@@ -103,8 +103,8 @@ function shortKeyName(linuxKey) {
 
 var MOUSE_BUTTON_OPTIONS = [
   { value: "1", label: "Left Click (1)" },
-  { value: "2", label: "Middle Click (2)" },
-  { value: "3", label: "Right Click (3)" },
+  { value: "2", label: "Right Click (2)" },
+  { value: "3", label: "Middle Click (3)" },
   { value: "4", label: "Back (4)" },
   { value: "5", label: "Forward (5)" },
   { value: "6", label: "Button 6" },
@@ -113,6 +113,7 @@ var MOUSE_BUTTON_OPTIONS = [
 ]
 
 var SPECIAL_OPTIONS = [
+  { value: "resolution-alternate", label: "DPI Shift" },
   { value: "resolution-up", label: "DPI Up" },
   { value: "resolution-down", label: "DPI Down" },
   { value: "resolution-cycle-up", label: "DPI Cycle Up" },
@@ -165,7 +166,7 @@ function formatMouseButton(num) {
 }
 
 function formatMacroPreview(steps) {
-  if (!Array.isArray(steps) || steps.length === 0) return "—"
+  if (!steps || !steps.length) return "—"
   var parts = []
   for (var i = 0; i < steps.length; i++) {
     var st = steps[i]

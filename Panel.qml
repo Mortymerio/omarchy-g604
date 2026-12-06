@@ -848,7 +848,7 @@ Panel {
 
                         // Scroll wheel bump on top-left (front)
                         ctx.beginPath()
-                        ctx.ellipse(w * 0.15, h * 0.18, w * 0.09, h * 0.12)
+                        ctx.roundedRect(w * 0.14, h * 0.17, w * 0.10, h * 0.13, 6, 6)
                         ctx.fillStyle = Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.35)
                         ctx.fill()
                         ctx.strokeStyle = Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.65)
