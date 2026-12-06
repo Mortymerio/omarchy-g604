@@ -776,6 +776,180 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
+              // Interactive G604 Side-View Thumb Grid Diagram (G4-G9)
+              Rectangle {
+                visible: root.isG604
+                width: parent.width
+                implicitHeight: diagramCol.implicitHeight + Style.space(14)
+                radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(8)) : 0
+                color: Style.selectedFillFor(root.foreground, root.accent)
+
+                Column {
+                  id: diagramCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.margins: Style.space(7)
+                  spacing: Style.space(6)
+
+                  // Orientation header: Front (Wheel) <--- ---> Back (Palm)
+                  Item {
+                    width: parent.width
+                    implicitHeight: Math.max(frontLbl.implicitHeight, backLbl.implicitHeight)
+
+                    PlainText {
+                      id: frontLbl
+                      anchors.left: parent.left
+                      text: strings.t("diagram.front")
+                      color: root.dim
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    PlainText {
+                      id: backLbl
+                      anchors.right: parent.right
+                      text: strings.t("diagram.back")
+                      color: root.dim
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+
+                  // Side-view silhouette + 2x3 clickable G4-G9 buttons
+                  Item {
+                    id: mouseSilhouette
+                    width: parent.width
+                    height: Style.space(124)
+
+                    Canvas {
+                      id: mouseCanvas
+                      anchors.fill: parent
+                      onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        var w = width
+                        var h = height
+
+                        // Subtle mouse side-profile silhouette (nose on left, palm arch on right)
+                        ctx.beginPath()
+                        ctx.moveTo(w * 0.04, h * 0.84)
+                        ctx.quadraticCurveTo(w * 0.03, h * 0.56, w * 0.14, h * 0.36)
+                        ctx.bezierCurveTo(w * 0.28, h * 0.12, w * 0.56, h * 0.06, w * 0.78, h * 0.18)
+                        ctx.bezierCurveTo(w * 0.94, h * 0.28, w * 0.97, h * 0.58, w * 0.95, h * 0.84)
+                        ctx.quadraticCurveTo(w * 0.94, h * 0.92, w * 0.84, h * 0.92)
+                        ctx.lineTo(w * 0.10, h * 0.92)
+                        ctx.quadraticCurveTo(w * 0.04, h * 0.92, w * 0.04, h * 0.84)
+                        ctx.closePath()
+                        ctx.fillStyle = Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
+                        ctx.fill()
+                        ctx.lineWidth = 1.5
+                        ctx.strokeStyle = Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.30)
+                        ctx.stroke()
+
+                        // Scroll wheel bump on top-left (front)
+                        ctx.beginPath()
+                        ctx.ellipse(w * 0.15, h * 0.18, w * 0.09, h * 0.12)
+                        ctx.fillStyle = Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.35)
+                        ctx.fill()
+                        ctx.strokeStyle = Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.65)
+                        ctx.stroke()
+                      }
+                      Connections {
+                        target: root
+                        function onForegroundChanged() { mouseCanvas.requestPaint() }
+                        function onAccentChanged() { mouseCanvas.requestPaint() }
+                      }
+                    }
+
+                    // 2x3 physical thumb grid (Front-to-Back = Left-to-Right):
+                    // Top row:    G7 (idx 6) · G8 (idx 7) · G9 (idx 8)
+                    // Bottom row: G4 (idx 3) · G6 (idx 5) · G5 (idx 4)
+                    Grid {
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.verticalCenterOffset: Style.space(6)
+                      columns: 3
+                      rowSpacing: Style.space(5)
+                      columnSpacing: Style.space(5)
+
+                      Repeater {
+                        model: [
+                          { idx: 6, tag: "G7" },
+                          { idx: 7, tag: "G8" },
+                          { idx: 8, tag: "G9" },
+                          { idx: 3, tag: "G4" },
+                          { idx: 5, tag: "G6" },
+                          { idx: 4, tag: "G5" }
+                        ]
+
+                        Rectangle {
+                          id: thumbTile
+                          required property var modelData
+                          readonly property var btnObj: {
+                            var list = (root.currentProfile && Array.isArray(root.currentProfile.buttons))
+                              ? root.currentProfile.buttons : []
+                            return modelData.idx < list.length ? list[modelData.idx] : null
+                          }
+                          readonly property bool isSelected: root.editingButtonIndex === modelData.idx
+
+                          width: Math.floor((mouseSilhouette.width * 0.72 - Style.space(10)) / 3)
+                          height: Style.space(36)
+                          radius: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(5)) : 0
+                          color: isSelected
+                            ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.28)
+                            : (tileMouse.containsMouse
+                                ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+                                : Qt.rgba(root.background.r, root.background.g, root.background.b, 0.65))
+                          border.width: isSelected ? 1.5 : 1
+                          border.color: isSelected
+                            ? root.accent
+                            : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+
+                          Column {
+                            anchors.centerIn: parent
+                            width: parent.width - Style.space(6)
+                            spacing: Style.space(1)
+
+                            PlainText {
+                              width: parent.width
+                              horizontalAlignment: Text.AlignHCenter
+                              font.bold: true
+                              font.pixelSize: Style.font.bodySmall
+                              color: thumbTile.isSelected ? root.accent : root.foreground
+                              text: thumbTile.modelData.tag
+                            }
+
+                            PlainText {
+                              width: parent.width
+                              horizontalAlignment: Text.AlignHCenter
+                              font.pixelSize: Math.max(9, Style.font.caption - 1)
+                              color: root.dim
+                              text: KeyMap.formatButtonBinding(thumbTile.btnObj)
+                            }
+                          }
+
+                          MouseArea {
+                            id: tileMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (thumbTile.btnObj) root.startEditingButton(thumbTile.btnObj)
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  PlainText {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    color: root.dim
+                    font.pixelSize: Style.font.caption
+                    text: strings.t("diagram.hint")
+                  }
+                }
+              }
+
               // Inline Button Editor Card
               Rectangle {
                 visible: root.editingButtonIndex >= 0
