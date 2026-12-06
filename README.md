@@ -162,13 +162,13 @@ ratbagctl list
 ### Via Omarchy CLI (Recommended)
 
 ```bash
-omarchy plugin add https://github.com/<your-username>/omarchy-g604.git --enable
+omarchy plugin add https://github.com/Mortymerio/omarchy-g604.git --enable
 ```
 
 ### Manual / Local Install
 
 ```bash
-git clone https://github.com/<your-username>/omarchy-g604.git ~/.config/omarchy/plugins/io.github.mortymerio.g604
+git clone https://github.com/Mortymerio/omarchy-g604.git ~/.config/omarchy/plugins/io.github.mortymerio.g604
 omarchy plugin validate ~/.config/omarchy/plugins/io.github.mortymerio.g604
 omarchy plugin enable io.github.mortymerio.g604 right
 ```
