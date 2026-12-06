@@ -109,10 +109,11 @@ G604_BUTTON_LABELS: dict[int, tuple[str, str]] = {
     8: ("G9", "thumb"),
     9: ("DPI Down (G10)", "top"),
     10: ("DPI Up (G11)", "top"),
-    11: ("Wheel Right", "wheel"),
-    12: ("Wheel Left", "wheel"),
-    13: ("Profile Cycle", "top"),
-    14: ("Extra Button", "top"),
+    11: ("Wheel Left", "wheel"),
+    12: ("Wheel Right", "wheel"),
+    13: ("Mode / Extra 1", "top"),
+    14: ("Mode / Extra 2", "top"),
+    15: ("Mode / Extra 3", "top"),
 }
 
 GENERIC_BUTTON_LABELS: dict[int, tuple[str, str]] = {
@@ -129,6 +130,24 @@ CONFIG_DIR = Path(
 )
 PRESETS_DIR = CONFIG_DIR / "presets"
 MACROS_FILE = CONFIG_DIR / "macros.json"
+PROFILE_NAMES_FILE = CONFIG_DIR / "profile_names.json"
+
+
+def load_local_profile_names() -> dict[str, str]:
+    if not PROFILE_NAMES_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(PROFILE_NAMES_FILE.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_local_profile_name(profile_idx: int, name: str) -> None:
+    names = load_local_profile_names()
+    names[str(profile_idx)] = sanitize_name(name)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILE_NAMES_FILE.write_text(json.dumps(names, indent=2), encoding="utf-8")
 
 
 def sanitize_name(raw: str) -> str:
@@ -414,6 +433,20 @@ class RatbagBackend:
         self.GLib = GLib
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
+    def _get_all(self, path: str, iface: str) -> dict[str, Any]:
+        res = self.bus.call_sync(
+            self.BUS_NAME,
+            path,
+            self.IFACE_PROPS,
+            "GetAll",
+            self.GLib.Variant("(s)", (iface,)),
+            self.GLib.VariantType("(a{sv})"),
+            self.Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        return res.unpack()[0]
+
     def _get_prop(self, path: str, iface: str, prop: str) -> Any:
         res = self.bus.call_sync(
             self.BUS_NAME,
@@ -489,44 +522,50 @@ class RatbagBackend:
                 "savedMacros": load_saved_macros(),
             }
 
-        name = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Name"))
-        model = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Model"))
+        dev_props = self._get_all(dev_path, self.IFACE_DEVICE)
+        name = str(dev_props.get("Name", "Gaming Mouse")).strip()
+        model = str(dev_props.get("Model", ""))
         is_g604 = "g604" in name.lower() or "046d:4085" in model.lower()
-        profile_paths = self._get_prop(dev_path, self.IFACE_DEVICE, "Profiles")
+        profile_paths = dev_props.get("Profiles", [])
+        local_names = load_local_profile_names()
 
         profiles: list[dict[str, Any]] = []
         active_profile = 0
 
         for p_idx, p_path in enumerate(profile_paths):
-            p_name = str(self._get_prop(p_path, self.IFACE_PROFILE, "Name") or f"Profile {p_idx + 1}")
-            p_enabled = bool(self._get_prop(p_path, self.IFACE_PROFILE, "Enabled"))
-            p_active = bool(self._get_prop(p_path, self.IFACE_PROFILE, "IsActive"))
+            p_props = self._get_all(p_path, self.IFACE_PROFILE)
+            hw_name = str(p_props.get("Name", "") or "").strip()
+            p_name = hw_name or local_names.get(str(p_idx)) or f"Profile {p_idx + 1}"
+            p_enabled = not bool(p_props.get("Disabled", False))
+            p_active = bool(p_props.get("IsActive", False))
             if p_active:
                 active_profile = p_idx
-            report_rate = int(self._get_prop(p_path, self.IFACE_PROFILE, "ReportRate"))
-            report_rates = [int(r) for r in self._get_prop(p_path, self.IFACE_PROFILE, "ReportRates")]
+            report_rate = int(p_props.get("ReportRate", 1000))
+            report_rates = [int(r) for r in p_props.get("ReportRates", [])]
 
-            res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+            res_paths = p_props.get("Resolutions", [])
             resolutions: list[dict[str, Any]] = []
             for r_idx, r_path in enumerate(res_paths):
-                dpi_val = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
+                r_props = self._get_all(r_path, self.IFACE_RESOLUTION)
+                dpi_val = r_props.get("Resolution", 800)
                 dpi = int(dpi_val[0]) if isinstance(dpi_val, (tuple, list)) else int(dpi_val)
-                allowed = [int(x) for x in self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolutions")]
+                allowed = [int(x) for x in r_props.get("Resolutions", [])]
                 resolutions.append({
                     "index": r_idx,
                     "dpi": dpi,
                     "minDpi": min(allowed) if allowed else 100,
-                    "maxDpi": max(allowed) if allowed else 16000,
+                    "maxDpi": max(allowed) if allowed else 25500,
                     "step": (allowed[1] - allowed[0]) if len(allowed) >= 2 else 50,
-                    "active": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsActive")),
-                    "default": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsDefault")),
-                    "disabled": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled")),
+                    "active": bool(r_props.get("IsActive", False)),
+                    "default": bool(r_props.get("IsDefault", False)),
+                    "disabled": bool(r_props.get("IsDisabled", False)),
                 })
 
-            btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
+            btn_paths = p_props.get("Buttons", [])
             buttons: list[dict[str, Any]] = []
             for b_idx, b_path in enumerate(btn_paths):
-                mapping = self._get_prop(b_path, self.IFACE_BUTTON, "Mapping")
+                b_props = self._get_all(b_path, self.IFACE_BUTTON)
+                mapping = b_props.get("Mapping", (ACTION_NONE, 0))
                 act_type = int(mapping[0])
                 act_val = mapping[1]
                 label, group = button_meta(b_idx, is_g604)
@@ -589,7 +628,7 @@ class RatbagBackend:
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        self._set_prop(p_path, self.IFACE_PROFILE, "Enabled", self.GLib.Variant("b", bool(enabled)))
+        self._set_prop(p_path, self.IFACE_PROFILE, "Disabled", self.GLib.Variant("b", not bool(enabled)))
         self._commit(dev_path)
         return self.snapshot()
 
@@ -597,9 +636,14 @@ class RatbagBackend:
         dev_path = self._find_device_path()
         if not dev_path:
             raise RuntimeError("No mouse connected")
+        clean = sanitize_name(name)
+        save_local_profile_name(profile_idx, clean)
         p_path = self._get_profile_path(dev_path, profile_idx)
-        self._set_prop(p_path, self.IFACE_PROFILE, "Name", self.GLib.Variant("s", sanitize_name(name)))
-        self._commit(dev_path)
+        caps = self._get_prop(p_path, self.IFACE_PROFILE, "Capabilities")
+        # 101 = RATBAG_PROFILE_CAP_WRITABLE_NAME
+        if 101 in caps:
+            self._set_prop(p_path, self.IFACE_PROFILE, "Name", self.GLib.Variant("s", clean))
+            self._commit(dev_path)
         return self.snapshot()
 
     def set_report_rate(self, profile_idx: int, hz: int) -> dict[str, Any]:
@@ -1106,7 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
         err_msg = str(exc)
         err_code = "error"
         lower = err_msg.lower()
-        if "org.freedesktop.ratbag1" in lower or "serviceunknown" in lower or "namehasnoowner" in lower or "connect" in lower:
+        if "serviceunknown" in lower or "namehasnoowner" in lower or "could not connect" in lower or "failed to connect" in lower:
             err_code = "ratbagd_unavailable"
         payload = {
             "connected": False,

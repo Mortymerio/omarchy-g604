@@ -755,7 +755,7 @@ Panel {
                     width: parent.width
                     bar: root.bar
                     minimum: Number(modelData.minDpi || 100)
-                    maximum: Math.min(16000, Number(modelData.maxDpi || 16000))
+                    maximum: Number(modelData.maxDpi || 25500)
                     step: Number(modelData.step || 50)
                     integer: true
                     value: Number(modelData.dpi || 800)
