@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mortymerio.g604",
+  "name": "Logitech G604",
+  "version": "1.0.0",
+  "author": "mortymerio",
+  "license": "MIT",
+  "description": "Configure Logitech G604 (and libratbag gaming mice) from the Omarchy bar: onboard profiles, DPI stages, report rate, 15-button remapping, hardware macro recorder, presets, and HID++ battery status.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Logitech G604",
+    "description": "Control Logitech G604 profiles, DPI stages, polling rate, button mappings, hardware macros, presets, and battery.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

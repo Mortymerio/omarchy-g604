@@ -1,0 +1,1124 @@
+#!/usr/bin/env python3
+"""Backend CLI for the Omarchy Logitech G604 (and libratbag) shell plugin.
+
+Communicates with ratbagd over system D-Bus (org.freedesktop.ratbag1) and reads
+HID++ battery telemetry directly from Linux sysfs (/sys/class/power_supply/).
+All output is structured JSON for safe consumption by Quickshell / QML.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+# ---- Linux keycodes (linux/input-event-codes.h) ------------------------------
+KEY_NAME_TO_CODE: dict[str, int] = {
+    "KEY_ESC": 1, "KEY_1": 2, "KEY_2": 3, "KEY_3": 4, "KEY_4": 5,
+    "KEY_5": 6, "KEY_6": 7, "KEY_7": 8, "KEY_8": 9, "KEY_9": 10,
+    "KEY_0": 11, "KEY_MINUS": 12, "KEY_EQUAL": 13, "KEY_BACKSPACE": 14,
+    "KEY_TAB": 15, "KEY_Q": 16, "KEY_W": 17, "KEY_E": 18, "KEY_R": 19,
+    "KEY_T": 20, "KEY_Y": 21, "KEY_U": 22, "KEY_I": 23, "KEY_O": 24,
+    "KEY_P": 25, "KEY_LEFTBRACE": 26, "KEY_RIGHTBRACE": 27, "KEY_ENTER": 28,
+    "KEY_LEFTCTRL": 29, "KEY_A": 30, "KEY_S": 31, "KEY_D": 32, "KEY_F": 33,
+    "KEY_G": 34, "KEY_H": 35, "KEY_J": 36, "KEY_K": 37, "KEY_L": 38,
+    "KEY_SEMICOLON": 39, "KEY_APOSTROPHE": 40, "KEY_GRAVE": 41,
+    "KEY_LEFTSHIFT": 42, "KEY_BACKSLASH": 43, "KEY_Z": 44, "KEY_X": 45,
+    "KEY_C": 46, "KEY_V": 47, "KEY_B": 48, "KEY_N": 49, "KEY_M": 50,
+    "KEY_COMMA": 51, "KEY_DOT": 52, "KEY_SLASH": 53, "KEY_RIGHTSHIFT": 54,
+    "KEY_KPASTERISK": 55, "KEY_LEFTALT": 56, "KEY_SPACE": 57,
+    "KEY_CAPSLOCK": 58, "KEY_F1": 59, "KEY_F2": 60, "KEY_F3": 61,
+    "KEY_F4": 62, "KEY_F5": 63, "KEY_F6": 64, "KEY_F7": 65, "KEY_F8": 66,
+    "KEY_F9": 67, "KEY_F10": 68, "KEY_NUMLOCK": 69, "KEY_SCROLLLOCK": 70,
+    "KEY_KP7": 71, "KEY_KP8": 72, "KEY_KP9": 73, "KEY_KPMINUS": 74,
+    "KEY_KP4": 75, "KEY_KP5": 76, "KEY_KP6": 77, "KEY_KPPLUS": 78,
+    "KEY_KP1": 79, "KEY_KP2": 80, "KEY_KP3": 81, "KEY_KP0": 82,
+    "KEY_KPDOT": 83, "KEY_F11": 87, "KEY_F12": 88, "KEY_KPENTER": 96,
+    "KEY_RIGHTCTRL": 97, "KEY_KPSLASH": 98, "KEY_SYSRQ": 99,
+    "KEY_RIGHTALT": 100, "KEY_HOME": 102, "KEY_UP": 103, "KEY_PAGEUP": 104,
+    "KEY_LEFT": 105, "KEY_RIGHT": 106, "KEY_END": 107, "KEY_DOWN": 108,
+    "KEY_PAGEDOWN": 109, "KEY_INSERT": 110, "KEY_DELETE": 111,
+    "KEY_MUTE": 113, "KEY_VOLUMEDOWN": 114, "KEY_VOLUMEUP": 115,
+    "KEY_PAUSE": 119, "KEY_LEFTMETA": 125, "KEY_RIGHTMETA": 126,
+    "KEY_NEXTSONG": 163, "KEY_PLAYPAUSE": 164, "KEY_PREVIOUSSONG": 165,
+    "KEY_STOPCD": 166,
+    "KEY_F13": 183, "KEY_F14": 184, "KEY_F15": 185, "KEY_F16": 186,
+    "KEY_F17": 187, "KEY_F18": 188, "KEY_F19": 189, "KEY_F20": 190,
+    "KEY_F21": 191, "KEY_F22": 192, "KEY_F23": 193, "KEY_F24": 194,
+}
+CODE_TO_KEY_NAME: dict[int, str] = {v: k for k, v in KEY_NAME_TO_CODE.items()}
+
+# ---- ratbagd enums -----------------------------------------------------------
+ACTION_NONE = 0
+ACTION_BUTTON = 1
+ACTION_SPECIAL = 2
+ACTION_KEY = 3
+ACTION_MACRO = 4
+
+ACTION_TYPE_NAMES = {
+    ACTION_NONE: "none",
+    ACTION_BUTTON: "button",
+    ACTION_SPECIAL: "special",
+    ACTION_KEY: "key",
+    ACTION_MACRO: "macro",
+}
+
+MACRO_EVENT_NONE = 0
+MACRO_EVENT_KEY_PRESS = 1
+MACRO_EVENT_KEY_RELEASE = 2
+MACRO_EVENT_WAIT = 3
+
+SPECIAL_BASE = 1 << 30  # 0x40000000
+SPECIAL_NAME_TO_CODE: dict[str, int] = {
+    "unknown": SPECIAL_BASE + 0,
+    "doubleclick": SPECIAL_BASE + 1,
+    "wheel-left": SPECIAL_BASE + 2,
+    "wheel-right": SPECIAL_BASE + 3,
+    "wheel-up": SPECIAL_BASE + 4,
+    "wheel-down": SPECIAL_BASE + 5,
+    "ratchet-mode-switch": SPECIAL_BASE + 6,
+    "resolution-cycle-up": SPECIAL_BASE + 7,
+    "resolution-cycle-down": SPECIAL_BASE + 8,
+    "resolution-up": SPECIAL_BASE + 9,
+    "resolution-down": SPECIAL_BASE + 10,
+    "resolution-alternate": SPECIAL_BASE + 11,
+    "resolution-default": SPECIAL_BASE + 12,
+    "profile-cycle-up": SPECIAL_BASE + 13,
+    "profile-cycle-down": SPECIAL_BASE + 14,
+    "profile-up": SPECIAL_BASE + 15,
+    "profile-down": SPECIAL_BASE + 16,
+    "second-mode": SPECIAL_BASE + 17,
+    "battery-level": SPECIAL_BASE + 18,
+}
+CODE_TO_SPECIAL_NAME: dict[int, str] = {v: k for k, v in SPECIAL_NAME_TO_CODE.items()}
+
+G604_BUTTON_LABELS: dict[int, tuple[str, str]] = {
+    0: ("Left Click", "primary"),
+    1: ("Right Click", "primary"),
+    2: ("Middle Click", "wheel"),
+    3: ("G4", "thumb"),
+    4: ("G5", "thumb"),
+    5: ("G6", "thumb"),
+    6: ("G7", "thumb"),
+    7: ("G8", "thumb"),
+    8: ("G9", "thumb"),
+    9: ("DPI Down (G10)", "top"),
+    10: ("DPI Up (G11)", "top"),
+    11: ("Wheel Right", "wheel"),
+    12: ("Wheel Left", "wheel"),
+    13: ("Profile Cycle", "top"),
+    14: ("Extra Button", "top"),
+}
+
+GENERIC_BUTTON_LABELS: dict[int, tuple[str, str]] = {
+    0: ("Left Click", "primary"),
+    1: ("Right Click", "primary"),
+    2: ("Middle Click", "wheel"),
+    3: ("Back", "thumb"),
+    4: ("Forward", "thumb"),
+}
+
+CONFIG_DIR = Path(
+    os.environ.get("G604_CONFIG_DIR")
+    or os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "omarchy", "g604")
+)
+PRESETS_DIR = CONFIG_DIR / "presets"
+MACROS_FILE = CONFIG_DIR / "macros.json"
+
+
+def sanitize_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9 _-]", "", str(raw or "")).strip()
+    if not cleaned:
+        raise ValueError("Invalid name")
+    return cleaned[:40]
+
+
+def key_code_from_token(token: str | int) -> int:
+    if isinstance(token, int):
+        if 1 <= token <= 767:
+            return token
+        raise ValueError(f"Keycode out of range: {token}")
+    s = str(token).strip().upper()
+    if s.isdigit():
+        return key_code_from_token(int(s))
+    if not s.startswith("KEY_"):
+        s = "KEY_" + s
+    if s in KEY_NAME_TO_CODE:
+        return KEY_NAME_TO_CODE[s]
+    raise ValueError(f"Unknown key name: {token}")
+
+
+def key_name_from_code(code: int) -> str:
+    return CODE_TO_KEY_NAME.get(int(code), f"KEY_{int(code)}")
+
+
+def special_code_from_token(token: str | int) -> int:
+    if isinstance(token, int):
+        return token
+    s = str(token).strip().lower()
+    if s.isdigit():
+        return int(s)
+    if s in SPECIAL_NAME_TO_CODE:
+        return SPECIAL_NAME_TO_CODE[s]
+    raise ValueError(f"Unknown special action: {token}")
+
+
+def parse_macro_steps(raw: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, list) or len(data) == 0 or len(data) > 64:
+        raise ValueError("Macro must be a non-empty list of 1..64 steps")
+    steps: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Each macro step must be an object")
+        kind = str(item.get("type", "")).lower()
+        if kind in ("press", "release"):
+            code = key_code_from_token(item.get("key", ""))
+            steps.append({"type": kind, "code": code, "key": key_name_from_code(code)})
+        elif kind == "wait":
+            ms = int(item.get("ms", 0))
+            if ms < 1 or ms > 10000:
+                raise ValueError("Wait delay must be between 1 and 10000 ms")
+            steps.append({"type": "wait", "ms": ms})
+        else:
+            raise ValueError(f"Unsupported macro step type: {kind}")
+    return steps
+
+
+def macro_steps_to_tuples(steps: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for s in steps:
+        if s["type"] == "press":
+            out.append((MACRO_EVENT_KEY_PRESS, int(s["code"])))
+        elif s["type"] == "release":
+            out.append((MACRO_EVENT_KEY_RELEASE, int(s["code"])))
+        elif s["type"] == "wait":
+            out.append((MACRO_EVENT_WAIT, int(s["ms"])))
+    return out
+
+
+def tuples_to_macro_steps(tuples: list[tuple[int, int]]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for ev_type, val in tuples:
+        ev = int(ev_type)
+        v = int(val)
+        if ev == MACRO_EVENT_KEY_PRESS:
+            steps.append({"type": "press", "code": v, "key": key_name_from_code(v)})
+        elif ev == MACRO_EVENT_KEY_RELEASE:
+            steps.append({"type": "release", "code": v, "key": key_name_from_code(v)})
+        elif ev == MACRO_EVENT_WAIT:
+            steps.append({"type": "wait", "ms": v})
+    return steps
+
+
+def button_meta(index: int, is_g604: bool) -> tuple[str, str]:
+    if is_g604 and index in G604_BUTTON_LABELS:
+        return G604_BUTTON_LABELS[index]
+    if index in GENERIC_BUTTON_LABELS:
+        return GENERIC_BUTTON_LABELS[index]
+    return (f"Button {index + 1}", "extra")
+
+
+# ---- Sysfs HID++ Battery Reader ----------------------------------------------
+def read_sysfs_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def read_hidpp_battery(preferred_name: str = "") -> dict[str, Any]:
+    """Read battery telemetry from /sys/class/power_supply/hidpp_battery_*."""
+    candidates: list[dict[str, Any]] = []
+    for base in sorted(glob.glob("/sys/class/power_supply/hidpp_battery_*")):
+        model = read_sysfs_file(os.path.join(base, "model_name"))
+        status = read_sysfs_file(os.path.join(base, "status")) or "Unknown"
+        online = read_sysfs_file(os.path.join(base, "online")) == "1"
+        cap_raw = read_sysfs_file(os.path.join(base, "capacity"))
+        level = read_sysfs_file(os.path.join(base, "capacity_level")) or "Unknown"
+        percent: int | None = int(cap_raw) if cap_raw.isdigit() else None
+
+        lower = model.lower()
+        score = 0
+        if preferred_name and preferred_name.lower() in lower:
+            score += 100
+        if "g604" in lower:
+            score += 50
+        if "mouse" in lower:
+            score += 20
+        if "keyboard" in lower:
+            score -= 50
+        if online:
+            score += 5
+
+        candidates.append({
+            "score": score,
+            "present": True,
+            "online": online,
+            "model": model,
+            "percent": percent,
+            "level": level,
+            "status": status,
+        })
+
+    if not candidates:
+        return {
+            "present": False,
+            "online": False,
+            "model": "",
+            "percent": None,
+            "level": "Unknown",
+            "status": "Unknown",
+        }
+
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    best = candidates[0]
+    best.pop("score", None)
+    return best
+
+
+# ---- Presets & Saved Macros Storage ------------------------------------------
+def list_presets() -> list[dict[str, Any]]:
+    if not PRESETS_DIR.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(PRESETS_DIR.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            out.append({
+                "id": p.stem,
+                "name": str(data.get("name", p.stem))[:40],
+                "reportRate": int(data.get("reportRate", 1000)),
+                "dpiCount": len(data.get("resolutions", [])),
+                "buttonCount": len(data.get("buttons", [])),
+            })
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def save_preset_data(name: str, profile_snapshot: dict[str, Any]) -> str:
+    clean = sanitize_name(name)
+    slug = re.sub(r"\s+", "_", clean.lower())
+    PRESETS_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "name": clean,
+        "reportRate": profile_snapshot.get("reportRate", 1000),
+        "resolutions": profile_snapshot.get("resolutions", []),
+        "buttons": profile_snapshot.get("buttons", []),
+    }
+    (PRESETS_DIR / f"{slug}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return slug
+
+
+def load_preset_data(preset_id: str) -> dict[str, Any]:
+    clean = re.sub(r"[^a-z0-9_-]", "", str(preset_id).lower())
+    path = PRESETS_DIR / f"{clean}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Preset not found: {preset_id}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def delete_preset_data(preset_id: str) -> None:
+    clean = re.sub(r"[^a-z0-9_-]", "", str(preset_id).lower())
+    path = PRESETS_DIR / f"{clean}.json"
+    if path.is_file():
+        path.unlink()
+
+
+def load_saved_macros() -> list[dict[str, Any]]:
+    if not MACROS_FILE.is_file():
+        return [
+            {
+                "id": "copy",
+                "name": "Copy (Ctrl+C)",
+                "steps": [
+                    {"type": "press", "code": 29, "key": "KEY_LEFTCTRL"},
+                    {"type": "press", "code": 46, "key": "KEY_C"},
+                    {"type": "wait", "ms": 20},
+                    {"type": "release", "code": 46, "key": "KEY_C"},
+                    {"type": "release", "code": 29, "key": "KEY_LEFTCTRL"},
+                ],
+            },
+            {
+                "id": "paste",
+                "name": "Paste (Ctrl+V)",
+                "steps": [
+                    {"type": "press", "code": 29, "key": "KEY_LEFTCTRL"},
+                    {"type": "press", "code": 47, "key": "KEY_V"},
+                    {"type": "wait", "ms": 20},
+                    {"type": "release", "code": 47, "key": "KEY_V"},
+                    {"type": "release", "code": 29, "key": "KEY_LEFTCTRL"},
+                ],
+            },
+            {
+                "id": "undo",
+                "name": "Undo (Ctrl+Z)",
+                "steps": [
+                    {"type": "press", "code": 29, "key": "KEY_LEFTCTRL"},
+                    {"type": "press", "code": 44, "key": "KEY_Z"},
+                    {"type": "wait", "ms": 20},
+                    {"type": "release", "code": 44, "key": "KEY_Z"},
+                    {"type": "release", "code": 29, "key": "KEY_LEFTCTRL"},
+                ],
+            },
+        ]
+    try:
+        data = json.loads(MACROS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_macro_entry(name: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    clean = sanitize_name(name)
+    slug = re.sub(r"\s+", "_", clean.lower())
+    macros = [m for m in load_saved_macros() if m.get("id") != slug]
+    macros.append({"id": slug, "name": clean, "steps": steps})
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    MACROS_FILE.write_text(json.dumps(macros, indent=2), encoding="utf-8")
+    return macros
+
+
+def delete_macro_entry(macro_id: str) -> list[dict[str, Any]]:
+    clean = re.sub(r"[^a-z0-9_-]", "", str(macro_id).lower())
+    macros = [m for m in load_saved_macros() if m.get("id") != clean]
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    MACROS_FILE.write_text(json.dumps(macros, indent=2), encoding="utf-8")
+    return macros
+
+
+# ---- Backend Interface -------------------------------------------------------
+class RatbagBackend:
+    """Real ratbagd D-Bus backend using gi.repository.Gio."""
+
+    BUS_NAME = "org.freedesktop.ratbag1"
+    MANAGER_PATH = "/org/freedesktop/ratbag1"
+    IFACE_MANAGER = "org.freedesktop.ratbag1.Manager"
+    IFACE_DEVICE = "org.freedesktop.ratbag1.Device"
+    IFACE_PROFILE = "org.freedesktop.ratbag1.Profile"
+    IFACE_RESOLUTION = "org.freedesktop.ratbag1.Resolution"
+    IFACE_BUTTON = "org.freedesktop.ratbag1.Button"
+    IFACE_PROPS = "org.freedesktop.DBus.Properties"
+
+    def __init__(self) -> None:
+        from gi.repository import Gio, GLib  # type: ignore
+
+        self.Gio = Gio
+        self.GLib = GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def _get_prop(self, path: str, iface: str, prop: str) -> Any:
+        res = self.bus.call_sync(
+            self.BUS_NAME,
+            path,
+            self.IFACE_PROPS,
+            "Get",
+            self.GLib.Variant("(ss)", (iface, prop)),
+            self.GLib.VariantType("(v)"),
+            self.Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        return res.unpack()[0]
+
+    def _set_prop(self, path: str, iface: str, prop: str, variant: Any) -> None:
+        self.bus.call_sync(
+            self.BUS_NAME,
+            path,
+            self.IFACE_PROPS,
+            "Set",
+            self.GLib.Variant("(ssv)", (iface, prop, variant)),
+            None,
+            self.Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+
+    def _call(self, path: str, iface: str, method: str) -> Any:
+        res = self.bus.call_sync(
+            self.BUS_NAME,
+            path,
+            iface,
+            method,
+            None,
+            None,
+            self.Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        return res.unpack() if res else ()
+
+    def _find_device_path(self) -> str | None:
+        devices = self._get_prop(self.MANAGER_PATH, self.IFACE_MANAGER, "Devices")
+        if not devices:
+            return None
+        for dev_path in devices:
+            name = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Name"))
+            model = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Model"))
+            if "g604" in name.lower() or "046d:4085" in model.lower():
+                return dev_path
+        return devices[0]
+
+    def _commit(self, dev_path: str) -> None:
+        rc = self._call(dev_path, self.IFACE_DEVICE, "Commit")
+        if rc and int(rc[0]) != 0:
+            raise RuntimeError(f"ratbagd Commit() failed with code {rc[0]}")
+
+    def _get_profile_path(self, dev_path: str, profile_idx: int) -> str:
+        profiles = self._get_prop(dev_path, self.IFACE_DEVICE, "Profiles")
+        if profile_idx < 0 or profile_idx >= len(profiles):
+            raise ValueError(f"Profile index out of range: {profile_idx}")
+        return profiles[profile_idx]
+
+    def snapshot(self) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            batt = read_hidpp_battery("G604")
+            return {
+                "connected": False,
+                "error": "no_device",
+                "battery": batt,
+                "presets": list_presets(),
+                "savedMacros": load_saved_macros(),
+            }
+
+        name = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Name"))
+        model = str(self._get_prop(dev_path, self.IFACE_DEVICE, "Model"))
+        is_g604 = "g604" in name.lower() or "046d:4085" in model.lower()
+        profile_paths = self._get_prop(dev_path, self.IFACE_DEVICE, "Profiles")
+
+        profiles: list[dict[str, Any]] = []
+        active_profile = 0
+
+        for p_idx, p_path in enumerate(profile_paths):
+            p_name = str(self._get_prop(p_path, self.IFACE_PROFILE, "Name") or f"Profile {p_idx + 1}")
+            p_enabled = bool(self._get_prop(p_path, self.IFACE_PROFILE, "Enabled"))
+            p_active = bool(self._get_prop(p_path, self.IFACE_PROFILE, "IsActive"))
+            if p_active:
+                active_profile = p_idx
+            report_rate = int(self._get_prop(p_path, self.IFACE_PROFILE, "ReportRate"))
+            report_rates = [int(r) for r in self._get_prop(p_path, self.IFACE_PROFILE, "ReportRates")]
+
+            res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+            resolutions: list[dict[str, Any]] = []
+            for r_idx, r_path in enumerate(res_paths):
+                dpi_val = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
+                dpi = int(dpi_val[0]) if isinstance(dpi_val, (tuple, list)) else int(dpi_val)
+                allowed = [int(x) for x in self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolutions")]
+                resolutions.append({
+                    "index": r_idx,
+                    "dpi": dpi,
+                    "minDpi": min(allowed) if allowed else 100,
+                    "maxDpi": max(allowed) if allowed else 16000,
+                    "step": (allowed[1] - allowed[0]) if len(allowed) >= 2 else 50,
+                    "active": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsActive")),
+                    "default": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsDefault")),
+                    "disabled": bool(self._get_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled")),
+                })
+
+            btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
+            buttons: list[dict[str, Any]] = []
+            for b_idx, b_path in enumerate(btn_paths):
+                mapping = self._get_prop(b_path, self.IFACE_BUTTON, "Mapping")
+                act_type = int(mapping[0])
+                act_val = mapping[1]
+                label, group = button_meta(b_idx, is_g604)
+                btn_obj: dict[str, Any] = {
+                    "index": b_idx,
+                    "label": label,
+                    "group": group,
+                    "actionType": ACTION_TYPE_NAMES.get(act_type, "none"),
+                }
+                if act_type == ACTION_BUTTON:
+                    btn_obj["button"] = int(act_val)
+                elif act_type == ACTION_SPECIAL:
+                    code = int(act_val)
+                    btn_obj["special"] = CODE_TO_SPECIAL_NAME.get(code, str(code))
+                elif act_type == ACTION_KEY:
+                    code = int(act_val)
+                    btn_obj["key"] = key_name_from_code(code)
+                    btn_obj["keyCode"] = code
+                elif act_type == ACTION_MACRO:
+                    btn_obj["macro"] = tuples_to_macro_steps(act_val)
+                buttons.append(btn_obj)
+
+            profiles.append({
+                "index": p_idx,
+                "name": p_name,
+                "enabled": p_enabled,
+                "active": p_active,
+                "reportRate": report_rate,
+                "reportRates": report_rates or [125, 250, 500, 1000],
+                "resolutions": resolutions,
+                "buttons": buttons,
+            })
+
+        return {
+            "connected": True,
+            "error": "",
+            "device": {
+                "name": name,
+                "model": model,
+                "isG604": is_g604,
+            },
+            "activeProfile": active_profile,
+            "profiles": profiles,
+            "battery": read_hidpp_battery(name),
+            "presets": list_presets(),
+            "savedMacros": load_saved_macros(),
+        }
+
+    def set_active_profile(self, profile_idx: int) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        self._call(p_path, self.IFACE_PROFILE, "SetActive")
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_profile_enabled(self, profile_idx: int, enabled: bool) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        self._set_prop(p_path, self.IFACE_PROFILE, "Enabled", self.GLib.Variant("b", bool(enabled)))
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_profile_name(self, profile_idx: int, name: str) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        self._set_prop(p_path, self.IFACE_PROFILE, "Name", self.GLib.Variant("s", sanitize_name(name)))
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_report_rate(self, profile_idx: int, hz: int) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        self._set_prop(p_path, self.IFACE_PROFILE, "ReportRate", self.GLib.Variant("u", int(hz)))
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_dpi(self, profile_idx: int, res_idx: int, dpi: int) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        r_path = res_paths[res_idx]
+        current = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
+        if isinstance(current, (tuple, list)):
+            var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (int(dpi), int(dpi))))
+        else:
+            var = self.GLib.Variant("v", self.GLib.Variant("u", int(dpi)))
+        self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_active_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        self._call(res_paths[res_idx], self.IFACE_RESOLUTION, "SetActive")
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_default_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        self._call(res_paths[res_idx], self.IFACE_RESOLUTION, "SetDefault")
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def set_dpi_disabled(self, profile_idx: int, res_idx: int, disabled: bool) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        self._set_prop(
+            res_paths[res_idx],
+            self.IFACE_RESOLUTION,
+            "IsDisabled",
+            self.GLib.Variant("b", bool(disabled)),
+        )
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def _apply_button_mapping(self, b_path: str, action_type: str, value: Any) -> None:
+        kind = action_type.lower()
+        if kind == "none":
+            self._call(b_path, self.IFACE_BUTTON, "Disable")
+            return
+        if kind == "button":
+            btn_num = int(value)
+            payload = self.GLib.Variant("(uv)", (ACTION_BUTTON, self.GLib.Variant("u", btn_num)))
+        elif kind == "special":
+            code = special_code_from_token(value)
+            payload = self.GLib.Variant("(uv)", (ACTION_SPECIAL, self.GLib.Variant("u", code)))
+        elif kind == "key":
+            code = key_code_from_token(value)
+            payload = self.GLib.Variant("(uv)", (ACTION_KEY, self.GLib.Variant("u", code)))
+        elif kind == "macro":
+            steps = parse_macro_steps(value)
+            tuples = macro_steps_to_tuples(steps)
+            payload = self.GLib.Variant("(uv)", (ACTION_MACRO, self.GLib.Variant("a(uu)", tuples)))
+        else:
+            raise ValueError(f"Unsupported action type: {action_type}")
+        self._set_prop(b_path, self.IFACE_BUTTON, "Mapping", payload)
+
+    def set_button(self, profile_idx: int, btn_idx: int, action_type: str, value: Any) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
+        self._apply_button_mapping(btn_paths[btn_idx], action_type, value)
+        self._commit(dev_path)
+        return self.snapshot()
+
+    def apply_preset(self, profile_idx: int, preset: dict[str, Any]) -> dict[str, Any]:
+        dev_path = self._find_device_path()
+        if not dev_path:
+            raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
+        if "reportRate" in preset:
+            self._set_prop(p_path, self.IFACE_PROFILE, "ReportRate", self.GLib.Variant("u", int(preset["reportRate"])))
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        for r in preset.get("resolutions", []):
+            r_idx = int(r["index"])
+            if r_idx >= len(res_paths):
+                continue
+            r_path = res_paths[r_idx]
+            current = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
+            dpi = int(r["dpi"])
+            if isinstance(current, (tuple, list)):
+                var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (dpi, dpi)))
+            else:
+                var = self.GLib.Variant("v", self.GLib.Variant("u", dpi))
+            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
+            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", bool(r.get("disabled", False))))
+            if r.get("active"):
+                self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
+        btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
+        for b in preset.get("buttons", []):
+            b_idx = int(b["index"])
+            if b_idx >= len(btn_paths):
+                continue
+            atype = b.get("actionType", "none")
+            if atype == "button":
+                self._apply_button_mapping(btn_paths[b_idx], "button", b.get("button", 1))
+            elif atype == "special":
+                self._apply_button_mapping(btn_paths[b_idx], "special", b.get("special", "unknown"))
+            elif atype == "key":
+                self._apply_button_mapping(btn_paths[b_idx], "key", b.get("key", "KEY_A"))
+            elif atype == "macro":
+                self._apply_button_mapping(btn_paths[b_idx], "macro", b.get("macro", []))
+            else:
+                self._apply_button_mapping(btn_paths[b_idx], "none", None)
+        self._commit(dev_path)
+        return self.snapshot()
+
+
+# ---- Mock Backend (for deterministic testing & UI previews) ------------------
+class MockRatbagBackend:
+    """File-backed G604 simulator matching the exact RatbagBackend JSON schema."""
+
+    def __init__(self, state_file: Path) -> None:
+        self.state_file = state_file
+        if not self.state_file.is_file():
+            self._save(self._default_state())
+
+    @staticmethod
+    def _default_buttons(profile_idx: int) -> list[dict[str, Any]]:
+        defaults: list[tuple[str, Any]] = [
+            ("button", 1),
+            ("button", 3),
+            ("button", 2),
+            ("button", 4),
+            ("button", 5),
+            ("key", "KEY_LEFTCTRL" if profile_idx == 0 else "KEY_1"),
+            ("key", "KEY_LEFTSHIFT" if profile_idx == 0 else "KEY_2"),
+            ("key", "KEY_LEFTALT" if profile_idx == 0 else "KEY_3"),
+            ("macro", [
+                {"type": "press", "code": 29, "key": "KEY_LEFTCTRL"},
+                {"type": "press", "code": 46, "key": "KEY_C"},
+                {"type": "wait", "ms": 20},
+                {"type": "release", "code": 46, "key": "KEY_C"},
+                {"type": "release", "code": 29, "key": "KEY_LEFTCTRL"},
+            ]),
+            ("special", "resolution-down"),
+            ("special", "resolution-up"),
+            ("special", "wheel-right"),
+            ("special", "wheel-left"),
+            ("special", "profile-cycle-up"),
+            ("none", None),
+        ]
+        out: list[dict[str, Any]] = []
+        for idx, (atype, val) in enumerate(defaults):
+            label, group = button_meta(idx, True)
+            item: dict[str, Any] = {
+                "index": idx,
+                "label": label,
+                "group": group,
+                "actionType": atype,
+            }
+            if atype == "button":
+                item["button"] = val
+            elif atype == "special":
+                item["special"] = val
+            elif atype == "key":
+                item["key"] = val
+                item["keyCode"] = KEY_NAME_TO_CODE[val]
+            elif atype == "macro":
+                item["macro"] = val
+            out.append(item)
+        return out
+
+    @classmethod
+    def _default_state(cls) -> dict[str, Any]:
+        names = ["Desktop", "FPS Gaming", "MMO / Work", "Profile 4", "Profile 5"]
+        dpi_sets = [
+            [800, 1200, 1600, 2400, 3200],
+            [400, 800, 1600, 3200, 6400],
+            [1000, 1600, 2400, 3200, 4800],
+            [800, 1600, 2400, 3200, 6400],
+            [800, 1600, 2400, 3200, 6400],
+        ]
+        profiles: list[dict[str, Any]] = []
+        for p_idx in range(5):
+            resolutions = [
+                {
+                    "index": r_idx,
+                    "dpi": dpi_sets[p_idx][r_idx],
+                    "minDpi": 100,
+                    "maxDpi": 16000,
+                    "step": 50,
+                    "active": r_idx == 2,
+                    "default": r_idx == 2,
+                    "disabled": False,
+                }
+                for r_idx in range(5)
+            ]
+            profiles.append({
+                "index": p_idx,
+                "name": names[p_idx],
+                "enabled": p_idx < 3,
+                "active": p_idx == 0,
+                "reportRate": 1000 if p_idx < 2 else 500,
+                "reportRates": [125, 250, 500, 1000],
+                "resolutions": resolutions,
+                "buttons": cls._default_buttons(p_idx),
+            })
+        return {
+            "connected": True,
+            "error": "",
+            "device": {
+                "name": "Logitech G604",
+                "model": "usb:046d:4085:0",
+                "isG604": True,
+            },
+            "activeProfile": 0,
+            "profiles": profiles,
+            "battery": {
+                "present": True,
+                "online": True,
+                "model": "G604 Wireless Gaming Mouse",
+                "percent": None,
+                "level": "Normal",
+                "status": "Discharging",
+            },
+        }
+
+    def _load(self) -> dict[str, Any]:
+        return json.loads(self.state_file.read_text(encoding="utf-8"))
+
+    def _save(self, st: dict[str, Any]) -> None:
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
+
+    def snapshot(self) -> dict[str, Any]:
+        st = self._load()
+        st["presets"] = list_presets()
+        st["savedMacros"] = load_saved_macros()
+        return st
+
+    def set_active_profile(self, profile_idx: int) -> dict[str, Any]:
+        st = self._load()
+        if profile_idx < 0 or profile_idx >= len(st["profiles"]):
+            raise ValueError("Profile index out of range")
+        st["activeProfile"] = profile_idx
+        for p in st["profiles"]:
+            p["active"] = p["index"] == profile_idx
+        self._save(st)
+        return self.snapshot()
+
+    def set_profile_enabled(self, profile_idx: int, enabled: bool) -> dict[str, Any]:
+        st = self._load()
+        st["profiles"][profile_idx]["enabled"] = bool(enabled)
+        self._save(st)
+        return self.snapshot()
+
+    def set_profile_name(self, profile_idx: int, name: str) -> dict[str, Any]:
+        st = self._load()
+        st["profiles"][profile_idx]["name"] = sanitize_name(name)
+        self._save(st)
+        return self.snapshot()
+
+    def set_report_rate(self, profile_idx: int, hz: int) -> dict[str, Any]:
+        st = self._load()
+        p = st["profiles"][profile_idx]
+        if int(hz) not in p["reportRates"]:
+            raise ValueError(f"Unsupported report rate: {hz}")
+        p["reportRate"] = int(hz)
+        self._save(st)
+        return self.snapshot()
+
+    def set_dpi(self, profile_idx: int, res_idx: int, dpi: int) -> dict[str, Any]:
+        st = self._load()
+        r = st["profiles"][profile_idx]["resolutions"][res_idx]
+        snapped = max(r["minDpi"], min(r["maxDpi"], int(round(dpi / r["step"]) * r["step"])))
+        r["dpi"] = snapped
+        self._save(st)
+        return self.snapshot()
+
+    def set_active_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
+        st = self._load()
+        for r in st["profiles"][profile_idx]["resolutions"]:
+            r["active"] = r["index"] == res_idx
+        self._save(st)
+        return self.snapshot()
+
+    def set_default_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
+        st = self._load()
+        for r in st["profiles"][profile_idx]["resolutions"]:
+            r["default"] = r["index"] == res_idx
+        self._save(st)
+        return self.snapshot()
+
+    def set_dpi_disabled(self, profile_idx: int, res_idx: int, disabled: bool) -> dict[str, Any]:
+        st = self._load()
+        st["profiles"][profile_idx]["resolutions"][res_idx]["disabled"] = bool(disabled)
+        self._save(st)
+        return self.snapshot()
+
+    def set_button(self, profile_idx: int, btn_idx: int, action_type: str, value: Any) -> dict[str, Any]:
+        st = self._load()
+        b = st["profiles"][profile_idx]["buttons"][btn_idx]
+        for k in ("button", "special", "key", "keyCode", "macro"):
+            b.pop(k, None)
+        kind = action_type.lower()
+        b["actionType"] = kind
+        if kind == "button":
+            b["button"] = int(value)
+        elif kind == "special":
+            code = special_code_from_token(value)
+            b["special"] = CODE_TO_SPECIAL_NAME.get(code, str(value))
+        elif kind == "key":
+            code = key_code_from_token(value)
+            b["key"] = key_name_from_code(code)
+            b["keyCode"] = code
+        elif kind == "macro":
+            b["macro"] = parse_macro_steps(value)
+        elif kind != "none":
+            raise ValueError(f"Unsupported action type: {action_type}")
+        self._save(st)
+        return self.snapshot()
+
+    def apply_preset(self, profile_idx: int, preset: dict[str, Any]) -> dict[str, Any]:
+        st = self._load()
+        p = st["profiles"][profile_idx]
+        if "reportRate" in preset:
+            p["reportRate"] = int(preset["reportRate"])
+        if "resolutions" in preset:
+            p["resolutions"] = preset["resolutions"]
+        if "buttons" in preset:
+            p["buttons"] = preset["buttons"]
+        self._save(st)
+        return self.snapshot()
+
+
+# ---- CLI Entrypoint ----------------------------------------------------------
+def parse_bool(val: str) -> bool:
+    return str(val).strip().lower() in ("1", "true", "on", "yes")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="g604-ctl", description="Logitech G604 / libratbag JSON controller")
+    p.add_argument("--mock", action="store_true", help="Use local mock G604 backend")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+
+    prof = sub.add_parser("profile")
+    prof_sub = prof.add_subparsers(dest="subcmd", required=True)
+    p_act = prof_sub.add_parser("active")
+    p_act.add_argument("index", type=int)
+    p_en = prof_sub.add_parser("enable")
+    p_en.add_argument("index", type=int)
+    p_en.add_argument("state")
+    p_nm = prof_sub.add_parser("name")
+    p_nm.add_argument("index", type=int)
+    p_nm.add_argument("name")
+
+    rate = sub.add_parser("rate")
+    rate_sub = rate.add_subparsers(dest="subcmd", required=True)
+    r_set = rate_sub.add_parser("set")
+    r_set.add_argument("profile", type=int)
+    r_set.add_argument("hz", type=int)
+
+    dpi = sub.add_parser("dpi")
+    dpi_sub = dpi.add_subparsers(dest="subcmd", required=True)
+    d_set = dpi_sub.add_parser("set")
+    d_set.add_argument("profile", type=int)
+    d_set.add_argument("resolution", type=int)
+    d_set.add_argument("value", type=int)
+    d_act = dpi_sub.add_parser("active")
+    d_act.add_argument("profile", type=int)
+    d_act.add_argument("resolution", type=int)
+    d_def = dpi_sub.add_parser("default")
+    d_def.add_argument("profile", type=int)
+    d_def.add_argument("resolution", type=int)
+    d_dis = dpi_sub.add_parser("disable")
+    d_dis.add_argument("profile", type=int)
+    d_dis.add_argument("resolution", type=int)
+    d_dis.add_argument("state")
+
+    btn = sub.add_parser("button")
+    btn_sub = btn.add_subparsers(dest="subcmd", required=True)
+    b_set = btn_sub.add_parser("set")
+    b_set.add_argument("profile", type=int)
+    b_set.add_argument("button", type=int)
+    b_set.add_argument("action_type", choices=["none", "button", "special", "key", "macro"])
+    b_set.add_argument("value", nargs="?", default="")
+
+    preset = sub.add_parser("preset")
+    pr_sub = preset.add_subparsers(dest="subcmd", required=True)
+    pr_sub.add_parser("list")
+    pr_save = pr_sub.add_parser("save")
+    pr_save.add_argument("name")
+    pr_save.add_argument("profile", type=int)
+    pr_load = pr_sub.add_parser("load")
+    pr_load.add_argument("preset_id")
+    pr_load.add_argument("profile", type=int)
+    pr_del = pr_sub.add_parser("delete")
+    pr_del.add_argument("preset_id")
+
+    macro = sub.add_parser("macro")
+    m_sub = macro.add_subparsers(dest="subcmd", required=True)
+    m_sub.add_parser("list")
+    m_save = m_sub.add_parser("save")
+    m_save.add_argument("name")
+    m_save.add_argument("steps_json")
+    m_del = m_sub.add_parser("delete")
+    m_del.add_argument("macro_id")
+
+    return p
+
+
+def get_backend(use_mock: bool) -> RatbagBackend | MockRatbagBackend:
+    mock_env = os.environ.get("G604_MOCK_FILE", "")
+    if use_mock or mock_env:
+        path = Path(mock_env) if mock_env else (CONFIG_DIR / "mock_state.json")
+        return MockRatbagBackend(path)
+    return RatbagBackend()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        backend = get_backend(args.mock)
+
+        if args.cmd == "status":
+            result = backend.snapshot()
+        elif args.cmd == "profile":
+            if args.subcmd == "active":
+                result = backend.set_active_profile(args.index)
+            elif args.subcmd == "enable":
+                result = backend.set_profile_enabled(args.index, parse_bool(args.state))
+            elif args.subcmd == "name":
+                result = backend.set_profile_name(args.index, args.name)
+            else:
+                raise ValueError("Unknown profile command")
+        elif args.cmd == "rate":
+            result = backend.set_report_rate(args.profile, args.hz)
+        elif args.cmd == "dpi":
+            if args.subcmd == "set":
+                result = backend.set_dpi(args.profile, args.resolution, args.value)
+            elif args.subcmd == "active":
+                result = backend.set_active_dpi(args.profile, args.resolution)
+            elif args.subcmd == "default":
+                result = backend.set_default_dpi(args.profile, args.resolution)
+            elif args.subcmd == "disable":
+                result = backend.set_dpi_disabled(args.profile, args.resolution, parse_bool(args.state))
+            else:
+                raise ValueError("Unknown dpi command")
+        elif args.cmd == "button":
+            result = backend.set_button(args.profile, args.button, args.action_type, args.value)
+        elif args.cmd == "preset":
+            if args.subcmd == "list":
+                result = backend.snapshot()
+            elif args.subcmd == "save":
+                snap = backend.snapshot()
+                prof = snap["profiles"][args.profile]
+                save_preset_data(args.name, prof)
+                result = backend.snapshot()
+            elif args.subcmd == "load":
+                preset_data = load_preset_data(args.preset_id)
+                result = backend.apply_preset(args.profile, preset_data)
+            elif args.subcmd == "delete":
+                delete_preset_data(args.preset_id)
+                result = backend.snapshot()
+            else:
+                raise ValueError("Unknown preset command")
+        elif args.cmd == "macro":
+            if args.subcmd == "save":
+                steps = parse_macro_steps(args.steps_json)
+                save_macro_entry(args.name, steps)
+            elif args.subcmd == "delete":
+                delete_macro_entry(args.macro_id)
+            result = backend.snapshot()
+        else:
+            raise ValueError("Unknown command")
+
+        print(json.dumps(result))
+        return 0
+    except Exception as exc:
+        err_msg = str(exc)
+        err_code = "error"
+        lower = err_msg.lower()
+        if "org.freedesktop.ratbag1" in lower or "serviceunknown" in lower or "namehasnoowner" in lower or "connect" in lower:
+            err_code = "ratbagd_unavailable"
+        payload = {
+            "connected": False,
+            "error": err_code,
+            "errorDetail": err_msg[:240],
+            "battery": read_hidpp_battery("G604"),
+            "presets": list_presets(),
+            "savedMacros": load_saved_macros(),
+        }
+        print(json.dumps(payload))
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
