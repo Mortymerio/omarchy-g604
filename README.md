@@ -251,6 +251,14 @@ The QML UI delegates all hardware operations to `bin/g604-ctl`, which always pri
 
 ## Troubleshooting
 
+- **`No supported mouse detected` after boot or wake (even though battery shows `Normal`)**:
+  On boot or wake from sleep, `ratbagd` can start a few seconds before the wireless G604 finishes its HID++ handshake over the Lightspeed receiver. Because `/dev/hidraw*` already exists, `ratbagd` does not re-probe it until restarted.
+  - **Quick fix**: Wake the mouse and run `sudo systemctl restart ratbagd`, then click **Retry**.
+  - **Automatic fix (recommended)**: Install the bundled `udev` rule + `systemd` oneshot service so `ratbagd` automatically resyncs whenever the G604 comes online (only if `ratbagd` doesn't already see it):
+    ```bash
+    ~/.config/omarchy/plugins/io.github.mortymerio.g604/contrib/install-ratbagd-resync.sh
+    ```
+    *(Installs `contrib/systemd/ratbagd-g604-resync.service` and `contrib/udev/99-logitech-g604-ratbagd.rules` using `pkexec` or `sudo`.)*
 - **`ratbagd service required` shown in the panel**:
   Install `libratbag` and enable the daemon (`sudo pacman -S libratbag && sudo systemctl enable --now ratbagd`), then click **Refresh**.
 - **Mouse not detected over Bluetooth**:

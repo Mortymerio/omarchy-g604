@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_MODEL_NAME}=="G604 Wireless Gaming Mouse", ENV{POWER_SUPPLY_ONLINE}=="1", RUN+="/usr/bin/systemctl --no-block start ratbagd-g604-resync.service"

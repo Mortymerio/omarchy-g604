@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart ratbagd if Logitech G604 came online after ratbagd started
+After=ratbagd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 1; if /usr/bin/systemctl is-active --quiet ratbagd.service && ! /usr/bin/ratbagctl list 2>/dev/null | /usr/bin/grep -qi "G604"; then /usr/bin/systemctl restart ratbagd.service; fi'
