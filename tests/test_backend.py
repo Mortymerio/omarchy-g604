@@ -288,7 +288,7 @@ class TestG604Backend(unittest.TestCase):
             def _get_profile_path(self, dev_path, profile_idx):
                 return "/dev/0/p0"
 
-            def _get_all_props(self, path, iface):
+            def _get_all(self, path, iface):
                 if iface == self.IFACE_PROFILE:
                     return {
                         "ReportRate": 500,

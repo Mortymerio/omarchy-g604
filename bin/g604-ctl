@@ -467,29 +467,40 @@ def list_presets() -> list[dict[str, Any]]:
 
 def save_preset_data(name: str, profile_snapshot: dict[str, Any]) -> str:
     clean = sanitize_name(name)
-    slug = re.sub(r"\s+", "_", clean.lower())
+    slug = re.sub(r"[^a-z0-9_-]", "", re.sub(r"\s+", "_", clean.lower()))
+    if not slug:
+        raise ValueError("Invalid preset name")
     PRESETS_DIR.mkdir(parents=True, exist_ok=True)
+    path = PRESETS_DIR / f"{slug}.json"
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink preset: {slug}")
     payload = {
         "name": clean,
         "reportRate": profile_snapshot.get("reportRate", 1000),
         "resolutions": profile_snapshot.get("resolutions", []),
         "buttons": profile_snapshot.get("buttons", []),
     }
-    (PRESETS_DIR / f"{slug}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return slug
 
 
 def load_preset_data(preset_id: str) -> dict[str, Any]:
     clean = re.sub(r"[^a-z0-9_-]", "", str(preset_id).lower())
+    if not clean:
+        raise ValueError(f"Invalid preset id: {preset_id}")
     path = PRESETS_DIR / f"{clean}.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f"Preset not found: {preset_id}")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def delete_preset_data(preset_id: str) -> None:
     clean = re.sub(r"[^a-z0-9_-]", "", str(preset_id).lower())
+    if not clean:
+        raise ValueError(f"Invalid preset id: {preset_id}")
     path = PRESETS_DIR / f"{clean}.json"
+    if path.is_symlink():
+        raise ValueError(f"Refusing to delete symlink preset: {preset_id}")
     if path.is_file():
         path.unlink()
 
@@ -779,9 +790,9 @@ class RatbagBackend:
         dev_path = self._find_device_path()
         if not dev_path:
             raise RuntimeError("No mouse connected")
+        p_path = self._get_profile_path(dev_path, profile_idx)
         clean = sanitize_name(name)
         save_local_profile_name(profile_idx, clean)
-        p_path = self._get_profile_path(dev_path, profile_idx)
         caps = self._get_prop(p_path, self.IFACE_PROFILE, "Capabilities")
         # 101 = RATBAG_PROFILE_CAP_WRITABLE_NAME
         if 101 in caps:
@@ -798,13 +809,18 @@ class RatbagBackend:
         self._commit(dev_path)
         return self.snapshot()
 
+    def _get_resolution_path(self, p_path: str, res_idx: int) -> str:
+        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        if res_idx < 0 or res_idx >= len(res_paths):
+            raise ValueError(f"Resolution index {res_idx} out of range (0..{len(res_paths) - 1})")
+        return res_paths[res_idx]
+
     def set_dpi(self, profile_idx: int, res_idx: int, dpi: int) -> dict[str, Any]:
         dev_path = self._find_device_path()
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
-        r_path = res_paths[res_idx]
+        r_path = self._get_resolution_path(p_path, res_idx)
         current = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
         if isinstance(current, (tuple, list)):
             var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (int(dpi), int(dpi))))
@@ -819,8 +835,8 @@ class RatbagBackend:
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
-        self._call(res_paths[res_idx], self.IFACE_RESOLUTION, "SetActive")
+        r_path = self._get_resolution_path(p_path, res_idx)
+        self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
         self._commit(dev_path)
         return self.snapshot()
 
@@ -829,8 +845,8 @@ class RatbagBackend:
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
-        self._call(res_paths[res_idx], self.IFACE_RESOLUTION, "SetDefault")
+        r_path = self._get_resolution_path(p_path, res_idx)
+        self._call(r_path, self.IFACE_RESOLUTION, "SetDefault")
         self._commit(dev_path)
         return self.snapshot()
 
@@ -839,9 +855,9 @@ class RatbagBackend:
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
+        r_path = self._get_resolution_path(p_path, res_idx)
         self._set_prop(
-            res_paths[res_idx],
+            r_path,
             self.IFACE_RESOLUTION,
             "IsDisabled",
             self.GLib.Variant("b", bool(disabled)),
@@ -889,7 +905,7 @@ class RatbagBackend:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
 
-        p_props = self._get_all_props(p_path, self.IFACE_PROFILE)
+        p_props = self._get_all(p_path, self.IFACE_PROFILE)
         res_paths = list(p_props.get("Resolutions", ()))
         btn_paths = list(p_props.get("Buttons", ()))
         valid_rates = [int(r) for r in p_props.get("ReportRates", ())]
@@ -897,7 +913,7 @@ class RatbagBackend:
         res_bounds: dict[int, tuple[int, int]] = {}
         orig_res_state: list[tuple[str, Any, bool, bool]] = []
         for idx, r_path in enumerate(res_paths):
-            r_props = self._get_all_props(r_path, self.IFACE_RESOLUTION)
+            r_props = self._get_all(r_path, self.IFACE_RESOLUTION)
             avail = [int(x) for x in r_props.get("Resolutions", ())]
             if avail:
                 res_bounds[idx] = (min(avail), max(avail))
@@ -1190,21 +1206,42 @@ class MockRatbagBackend:
         self._save(st)
         return self.snapshot()
 
+    @staticmethod
+    def _checked_profile(st: dict[str, Any], profile_idx: int) -> dict[str, Any]:
+        profiles = st["profiles"]
+        if profile_idx < 0 or profile_idx >= len(profiles):
+            raise ValueError(f"Profile index {profile_idx} out of range (0..{len(profiles) - 1})")
+        return profiles[profile_idx]
+
+    @staticmethod
+    def _checked_res(p: dict[str, Any], res_idx: int) -> dict[str, Any]:
+        res = p["resolutions"]
+        if res_idx < 0 or res_idx >= len(res):
+            raise ValueError(f"Resolution index {res_idx} out of range (0..{len(res) - 1})")
+        return res[res_idx]
+
+    @staticmethod
+    def _checked_btn(p: dict[str, Any], btn_idx: int) -> dict[str, Any]:
+        btns = p["buttons"]
+        if btn_idx < 0 or btn_idx >= len(btns):
+            raise ValueError(f"Button index {btn_idx} out of range (0..{len(btns) - 1})")
+        return btns[btn_idx]
+
     def set_profile_enabled(self, profile_idx: int, enabled: bool) -> dict[str, Any]:
         st = self._load()
-        st["profiles"][profile_idx]["enabled"] = bool(enabled)
+        self._checked_profile(st, profile_idx)["enabled"] = bool(enabled)
         self._save(st)
         return self.snapshot()
 
     def set_profile_name(self, profile_idx: int, name: str) -> dict[str, Any]:
         st = self._load()
-        st["profiles"][profile_idx]["name"] = sanitize_name(name)
+        self._checked_profile(st, profile_idx)["name"] = sanitize_name(name)
         self._save(st)
         return self.snapshot()
 
     def set_report_rate(self, profile_idx: int, hz: int) -> dict[str, Any]:
         st = self._load()
-        p = st["profiles"][profile_idx]
+        p = self._checked_profile(st, profile_idx)
         if int(hz) not in p["reportRates"]:
             raise ValueError(f"Unsupported report rate: {hz}")
         p["reportRate"] = int(hz)
@@ -1213,7 +1250,7 @@ class MockRatbagBackend:
 
     def set_dpi(self, profile_idx: int, res_idx: int, dpi: int) -> dict[str, Any]:
         st = self._load()
-        r = st["profiles"][profile_idx]["resolutions"][res_idx]
+        r = self._checked_res(self._checked_profile(st, profile_idx), res_idx)
         snapped = max(r["minDpi"], min(r["maxDpi"], int(round(dpi / r["step"]) * r["step"])))
         r["dpi"] = snapped
         self._save(st)
@@ -1221,27 +1258,31 @@ class MockRatbagBackend:
 
     def set_active_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
         st = self._load()
-        for r in st["profiles"][profile_idx]["resolutions"]:
+        p = self._checked_profile(st, profile_idx)
+        self._checked_res(p, res_idx)
+        for r in p["resolutions"]:
             r["active"] = r["index"] == res_idx
         self._save(st)
         return self.snapshot()
 
     def set_default_dpi(self, profile_idx: int, res_idx: int) -> dict[str, Any]:
         st = self._load()
-        for r in st["profiles"][profile_idx]["resolutions"]:
+        p = self._checked_profile(st, profile_idx)
+        self._checked_res(p, res_idx)
+        for r in p["resolutions"]:
             r["default"] = r["index"] == res_idx
         self._save(st)
         return self.snapshot()
 
     def set_dpi_disabled(self, profile_idx: int, res_idx: int, disabled: bool) -> dict[str, Any]:
         st = self._load()
-        st["profiles"][profile_idx]["resolutions"][res_idx]["disabled"] = bool(disabled)
+        self._checked_res(self._checked_profile(st, profile_idx), res_idx)["disabled"] = bool(disabled)
         self._save(st)
         return self.snapshot()
 
     def set_button(self, profile_idx: int, btn_idx: int, action_type: str, value: Any) -> dict[str, Any]:
         st = self._load()
-        b = st["profiles"][profile_idx]["buttons"][btn_idx]
+        b = self._checked_btn(self._checked_profile(st, profile_idx), btn_idx)
         for k in ("button", "special", "key", "keyCode", "macro"):
             b.pop(k, None)
         kind = action_type.lower()
@@ -1431,7 +1472,10 @@ def main(argv: list[str] | None = None) -> int:
                 result = backend.snapshot()
             elif args.subcmd == "save":
                 snap = backend.snapshot()
-                prof = snap["profiles"][args.profile]
+                profiles = snap.get("profiles", [])
+                if args.profile < 0 or args.profile >= len(profiles):
+                    raise ValueError(f"Profile index {args.profile} out of range")
+                prof = profiles[args.profile]
                 save_preset_data(args.name, prof)
                 result = backend.snapshot()
             elif args.subcmd == "load":
