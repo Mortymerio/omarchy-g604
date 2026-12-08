@@ -264,6 +264,120 @@ class TestG604Backend(unittest.TestCase):
         self.assertIn('stat -c "%u:%g"', installer)
         self.assertIn('[ -L "$dst" ]', installer)
 
+    def test_ratbag_backend_rollback_semantics(self) -> None:
+        mod = load_ctl_module()
+
+        class FakeGLib:
+            @staticmethod
+            def Variant(sig: str, val):
+                return (sig, val)
+
+        class FakeRatbagBackend(mod.RatbagBackend):
+            def __init__(self, fail_on_write=None, fail_on_restore=None, fail_commit_count=0):
+                self.GLib = FakeGLib
+                self.fail_on_write = fail_on_write or set()
+                self.fail_on_restore = fail_on_restore or set()
+                self.fail_commit_count = fail_commit_count
+                self.in_rollback = False
+                self.ops: list[tuple[str, str, str]] = []
+                self.commit_calls = 0
+
+            def _find_device_path(self):
+                return "/dev/0"
+
+            def _get_profile_path(self, dev_path, profile_idx):
+                return "/dev/0/p0"
+
+            def _get_all_props(self, path, iface):
+                if iface == self.IFACE_PROFILE:
+                    return {
+                        "ReportRate": 500,
+                        "ReportRates": [125, 250, 500, 1000],
+                        "Resolutions": ["/dev/0/p0/r0"],
+                        "Buttons": ["/dev/0/p0/b0", "/dev/0/p0/b1"],
+                    }
+                if iface == self.IFACE_RESOLUTION:
+                    return {
+                        "Resolution": (800, 800),
+                        "Resolutions": [100, 800, 1600, 25500],
+                        "IsDisabled": False,
+                        "IsActive": True,
+                    }
+                return {}
+
+            def _get_prop(self, path, iface, prop):
+                if iface == self.IFACE_BUTTON and prop == "Mapping":
+                    return (mod.ACTION_BUTTON, 1 if path.endswith("b0") else 2)
+                return None
+
+            def _set_prop(self, path, iface, prop, val):
+                key = f"{path}:{prop}"
+                self.ops.append(("set", key, str(val)))
+                if not self.in_rollback and key in self.fail_on_write:
+                    self.in_rollback = True
+                    raise RuntimeError(f"write boom on {key}")
+                if self.in_rollback and key in self.fail_on_restore:
+                    raise RuntimeError(f"restore boom on {key}")
+
+            def _call(self, path, iface, method, *args):
+                key = f"{path}:{method}"
+                self.ops.append(("call", key, ""))
+                if not self.in_rollback and key in self.fail_on_write:
+                    self.in_rollback = True
+                    raise RuntimeError(f"call boom on {key}")
+                if self.in_rollback and key in self.fail_on_restore:
+                    raise RuntimeError(f"restore boom on {key}")
+
+            def _commit(self, dev_path):
+                self.commit_calls += 1
+                self.ops.append(("commit", dev_path, ""))
+                if self.fail_commit_count > 0:
+                    self.fail_commit_count -= 1
+                    self.in_rollback = True
+                    raise RuntimeError("commit timeout")
+
+        preset = {
+            "reportRate": 1000,
+            "resolutions": [{"index": 0, "dpi": 1600, "disabled": False, "active": True}],
+            "buttons": [
+                {"index": 0, "actionType": "key", "key": "KEY_A"},
+                {"index": 1, "actionType": "key", "key": "KEY_B"},
+            ],
+        }
+
+        # 1. Ambiguous failure on the very FIRST write must still trigger rollback and report verified restoration
+        b1 = FakeRatbagBackend(fail_on_write={"/dev/0/p0:ReportRate"})
+        with self.assertRaises(RuntimeError) as ctx1:
+            b1.apply_preset(0, preset)
+        self.assertIn("verified restored", str(ctx1.exception))
+        # Must have attempted restoring reportRate, resolution, and both buttons
+        restore_keys = [k for _, k, _ in b1.ops[1:]]
+        self.assertIn("/dev/0/p0:ReportRate", restore_keys)
+        self.assertIn("/dev/0/p0/b0:Mapping", restore_keys)
+        self.assertIn("/dev/0/p0/b1:Mapping", restore_keys)
+
+        # 2. Failure during rollback must NOT stop remaining restores and must report incomplete restoration
+        b2 = FakeRatbagBackend(
+            fail_on_write={"/dev/0/p0/b1:Mapping"},
+            fail_on_restore={"/dev/0/p0/b0:Mapping"},
+        )
+        with self.assertRaises(RuntimeError) as ctx2:
+            b2.apply_preset(0, preset)
+        msg2 = str(ctx2.exception)
+        self.assertIn("restoration incomplete", msg2)
+        self.assertNotIn("verified restored", msg2)
+        self.assertIn("button[0]", msg2)
+        # button[1] restore must still have been attempted after button[0] failed
+        self.assertGreaterEqual(sum(1 for _, k, _ in b2.ops if k == "/dev/0/p0/b1:Mapping"), 2)
+
+        # 3. Ambiguous commit failure must attempt rollback + re-commit; if re-commit fails, report incomplete
+        b3 = FakeRatbagBackend(fail_commit_count=2)
+        with self.assertRaises(RuntimeError) as ctx3:
+            b3.apply_preset(0, preset)
+        self.assertEqual(b3.commit_calls, 2)
+        self.assertIn("restoration incomplete", str(ctx3.exception))
+        self.assertIn("commit:", str(ctx3.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -923,86 +923,137 @@ class RatbagBackend:
         for b_path in btn_paths:
             orig_btn_mappings.append((b_path, self._get_prop(b_path, self.IFACE_BUTTON, "Mapping")))
 
-        staged_any = False
+        write_attempted = False
+        commit_attempted = False
         try:
             if "reportRate" in validated:
+                write_attempted = True
                 self._set_prop(
                     p_path,
                     self.IFACE_PROFILE,
                     "ReportRate",
                     self.GLib.Variant("u", validated["reportRate"]),
                 )
-                staged_any = True
 
             # Enable resolutions first, then set DPI/active, then disable requested stages,
             # avoiding ratbagd rejecting SetActive on a currently-disabled resolution.
             for r in validated["resolutions"]:
                 r_path = res_paths[r["index"]]
                 if not r["disabled"]:
+                    write_attempted = True
                     self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", False))
-                    staged_any = True
                 current = orig_res_state[r["index"]][1]
                 dpi = r["dpi"]
                 if isinstance(current, (tuple, list)):
                     var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (dpi, dpi)))
                 else:
                     var = self.GLib.Variant("v", self.GLib.Variant("u", dpi))
+                write_attempted = True
                 self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
-                staged_any = True
                 if r["active"]:
+                    write_attempted = True
                     self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
-                    staged_any = True
             for r in validated["resolutions"]:
                 if r["disabled"]:
                     r_path = res_paths[r["index"]]
+                    write_attempted = True
                     self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", True))
-                    staged_any = True
 
             for b in validated["buttons"]:
+                write_attempted = True
                 self._apply_button_mapping(btn_paths[b["index"]], b["actionType"], b["value"])
-                staged_any = True
 
+            commit_attempted = True
             self._commit(dev_path)
         except Exception as exc:
-            if staged_any:
-                # Best-effort rollback of uncommitted staged D-Bus changes.
+            if not write_attempted and not commit_attempted:
+                raise RuntimeError(f"Failed to apply preset before any device writes: {exc}") from exc
+
+            rollback_errors: list[str] = []
+
+            def _restore_step(label: str, fn: Any) -> None:
                 try:
-                    if orig_report_rate > 0:
-                        self._set_prop(
-                            p_path,
-                            self.IFACE_PROFILE,
-                            "ReportRate",
-                            self.GLib.Variant("u", orig_report_rate),
+                    fn()
+                except Exception as rb_exc:
+                    rollback_errors.append(f"{label}: {rb_exc}")
+
+            if orig_report_rate > 0:
+                _restore_step(
+                    "reportRate",
+                    lambda: self._set_prop(
+                        p_path,
+                        self.IFACE_PROFILE,
+                        "ReportRate",
+                        self.GLib.Variant("u", orig_report_rate),
+                    ),
+                )
+
+            for r_idx, (r_path, orig_dpi, orig_disabled, orig_active) in enumerate(orig_res_state):
+                if not orig_disabled:
+                    _restore_step(
+                        f"resolution[{r_idx}].enable",
+                        lambda rp=r_path: self._set_prop(rp, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", False)),
+                    )
+                if isinstance(orig_dpi, (tuple, list)) and len(orig_dpi) >= 2:
+                    var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (int(orig_dpi[0]), int(orig_dpi[1]))))
+                    _restore_step(
+                        f"resolution[{r_idx}].dpi",
+                        lambda rp=r_path, v=var: self._set_prop(rp, self.IFACE_RESOLUTION, "Resolution", v),
+                    )
+                elif orig_dpi is not None:
+                    var = self.GLib.Variant("v", self.GLib.Variant("u", int(orig_dpi)))
+                    _restore_step(
+                        f"resolution[{r_idx}].dpi",
+                        lambda rp=r_path, v=var: self._set_prop(rp, self.IFACE_RESOLUTION, "Resolution", v),
+                    )
+                if orig_active:
+                    _restore_step(
+                        f"resolution[{r_idx}].active",
+                        lambda rp=r_path: self._call(rp, self.IFACE_RESOLUTION, "SetActive"),
+                    )
+
+            for r_idx, (r_path, _orig_dpi, orig_disabled, _orig_active) in enumerate(orig_res_state):
+                if orig_disabled:
+                    _restore_step(
+                        f"resolution[{r_idx}].disable",
+                        lambda rp=r_path: self._set_prop(rp, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", True)),
+                    )
+
+            for b_idx, (b_path, orig_mapping) in enumerate(orig_btn_mappings):
+                if isinstance(orig_mapping, (tuple, list)) and len(orig_mapping) == 2:
+                    m_type, m_val = int(orig_mapping[0]), orig_mapping[1]
+                    if m_type == ACTION_NONE:
+                        _restore_step(
+                            f"button[{b_idx}]",
+                            lambda bp=b_path: self._call(bp, self.IFACE_BUTTON, "Disable"),
                         )
-                    for r_path, orig_dpi, orig_disabled, orig_active in orig_res_state:
-                        if not orig_disabled:
-                            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", False))
-                        if isinstance(orig_dpi, (tuple, list)) and len(orig_dpi) >= 2:
-                            var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (int(orig_dpi[0]), int(orig_dpi[1]))))
-                            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
-                        elif orig_dpi is not None:
-                            var = self.GLib.Variant("v", self.GLib.Variant("u", int(orig_dpi)))
-                            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
-                        if orig_active:
-                            self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
-                    for r_path, _orig_dpi, orig_disabled, _orig_active in orig_res_state:
-                        if orig_disabled:
-                            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", True))
-                    for b_path, orig_mapping in orig_btn_mappings:
-                        if isinstance(orig_mapping, (tuple, list)) and len(orig_mapping) == 2:
-                            m_type, m_val = int(orig_mapping[0]), orig_mapping[1]
-                            if m_type == ACTION_NONE:
-                                self._call(b_path, self.IFACE_BUTTON, "Disable")
-                            elif m_type in (ACTION_BUTTON, ACTION_SPECIAL, ACTION_KEY):
-                                payload = self.GLib.Variant("(uv)", (m_type, self.GLib.Variant("u", int(m_val))))
-                                self._set_prop(b_path, self.IFACE_BUTTON, "Mapping", payload)
-                            elif m_type == ACTION_MACRO:
-                                tuples = [(int(t), int(v)) for t, v in m_val]
-                                payload = self.GLib.Variant("(uv)", (ACTION_MACRO, self.GLib.Variant("a(uu)", tuples)))
-                                self._set_prop(b_path, self.IFACE_BUTTON, "Mapping", payload)
-                except Exception:
-                    pass
-            raise RuntimeError(f"Failed to apply preset (changes rolled back): {exc}") from exc
+                    elif m_type in (ACTION_BUTTON, ACTION_SPECIAL, ACTION_KEY):
+                        payload = self.GLib.Variant("(uv)", (m_type, self.GLib.Variant("u", int(m_val))))
+                        _restore_step(
+                            f"button[{b_idx}]",
+                            lambda bp=b_path, pl=payload: self._set_prop(bp, self.IFACE_BUTTON, "Mapping", pl),
+                        )
+                    elif m_type == ACTION_MACRO:
+                        tuples = [(int(t), int(v)) for t, v in m_val]
+                        payload = self.GLib.Variant("(uv)", (ACTION_MACRO, self.GLib.Variant("a(uu)", tuples)))
+                        _restore_step(
+                            f"button[{b_idx}]",
+                            lambda bp=b_path, pl=payload: self._set_prop(bp, self.IFACE_BUTTON, "Mapping", pl),
+                        )
+                else:
+                    rollback_errors.append(f"button[{b_idx}]: unparseable original mapping")
+
+            if commit_attempted:
+                _restore_step("commit", lambda: self._commit(dev_path))
+
+            if rollback_errors:
+                raise RuntimeError(
+                    "Failed to apply preset; restoration incomplete — device settings may be partially modified "
+                    f"(apply error: {exc}; rollback errors: {'; '.join(rollback_errors)})"
+                ) from exc
+            raise RuntimeError(
+                f"Failed to apply preset (original profile settings verified restored): {exc}"
+            ) from exc
         return self.snapshot()
 
 
