@@ -235,6 +235,149 @@ def tuples_to_macro_steps(tuples: list[tuple[int, int]]) -> list[dict[str, Any]]
     return steps
 
 
+def _require_strict_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Field '{field}' must be an integer")
+    return value
+
+
+VALID_PRESET_ACTION_TYPES = frozenset({"none", "button", "special", "key", "macro"})
+
+
+def validate_and_normalize_preset(
+    preset: Any,
+    *,
+    num_resolutions: int,
+    num_buttons: int,
+    valid_report_rates: list[int] | None = None,
+    resolution_bounds: dict[int, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Validate an entire preset against the target profile before any writes."""
+    if not isinstance(preset, dict):
+        raise ValueError("Preset must be a JSON object")
+
+    normalized: dict[str, Any] = {}
+
+    if "reportRate" in preset:
+        hz = _require_strict_int(preset["reportRate"], "reportRate")
+        if hz <= 0:
+            raise ValueError(f"Invalid reportRate: {hz}")
+        if valid_report_rates and hz not in valid_report_rates:
+            raise ValueError(f"Unsupported reportRate: {hz}")
+        normalized["reportRate"] = hz
+
+    res_out: list[dict[str, Any]] = []
+    if "resolutions" in preset:
+        raw_res = preset["resolutions"]
+        if not isinstance(raw_res, list):
+            raise ValueError("Preset 'resolutions' must be a list")
+        seen_res: set[int] = set()
+        for entry in raw_res:
+            if not isinstance(entry, dict):
+                raise ValueError("Each preset resolution entry must be an object")
+            if "index" not in entry or "dpi" not in entry:
+                raise ValueError("Preset resolution entry requires 'index' and 'dpi'")
+            r_idx = _require_strict_int(entry["index"], "resolutions[].index")
+            if r_idx < 0 or r_idx >= num_resolutions:
+                raise ValueError(
+                    f"Preset resolution index {r_idx} out of range (0..{num_resolutions - 1})"
+                )
+            if r_idx in seen_res:
+                raise ValueError(f"Duplicate preset resolution index: {r_idx}")
+            seen_res.add(r_idx)
+
+            dpi = _require_strict_int(entry["dpi"], f"resolutions[{r_idx}].dpi")
+            if dpi <= 0:
+                raise ValueError(f"Invalid DPI {dpi} for resolution {r_idx}")
+            if resolution_bounds and r_idx in resolution_bounds:
+                min_dpi, max_dpi = resolution_bounds[r_idx]
+                if dpi < min_dpi or dpi > max_dpi:
+                    raise ValueError(
+                        f"DPI {dpi} for resolution {r_idx} out of range ({min_dpi}..{max_dpi})"
+                    )
+
+            disabled = entry.get("disabled", False)
+            if not isinstance(disabled, bool):
+                raise ValueError(f"Field 'resolutions[{r_idx}].disabled' must be a boolean")
+            active = entry.get("active", False)
+            if not isinstance(active, bool):
+                raise ValueError(f"Field 'resolutions[{r_idx}].active' must be a boolean")
+            if active and disabled:
+                raise ValueError(f"Resolution {r_idx} cannot be both active and disabled")
+
+            res_out.append({
+                "index": r_idx,
+                "dpi": dpi,
+                "disabled": disabled,
+                "active": active,
+            })
+        if res_out and len(res_out) == num_resolutions and all(r["disabled"] for r in res_out):
+            raise ValueError("Cannot disable all resolutions in a profile")
+    normalized["resolutions"] = res_out
+
+    btn_out: list[dict[str, Any]] = []
+    if "buttons" in preset:
+        raw_btns = preset["buttons"]
+        if not isinstance(raw_btns, list):
+            raise ValueError("Preset 'buttons' must be a list")
+        seen_btns: set[int] = set()
+        for entry in raw_btns:
+            if not isinstance(entry, dict):
+                raise ValueError("Each preset button entry must be an object")
+            if "index" not in entry or "actionType" not in entry:
+                raise ValueError("Preset button entry requires 'index' and 'actionType'")
+            b_idx = _require_strict_int(entry["index"], "buttons[].index")
+            if b_idx < 0 or b_idx >= num_buttons:
+                raise ValueError(
+                    f"Preset button index {b_idx} out of range (0..{num_buttons - 1})"
+                )
+            if b_idx in seen_btns:
+                raise ValueError(f"Duplicate preset button index: {b_idx}")
+            seen_btns.add(b_idx)
+
+            raw_atype = entry["actionType"]
+            if not isinstance(raw_atype, str):
+                raise ValueError(f"Invalid actionType for button {b_idx}: {raw_atype!r}")
+            atype = raw_atype.strip().lower()
+            if atype not in VALID_PRESET_ACTION_TYPES:
+                raise ValueError(f"Unsupported action type for button {b_idx}: {raw_atype}")
+
+            norm_btn: dict[str, Any] = {"index": b_idx, "actionType": atype}
+            if atype == "none":
+                norm_btn["value"] = None
+            elif atype == "button":
+                if "button" not in entry:
+                    raise ValueError(f"Button {b_idx} with actionType 'button' requires 'button'")
+                btn_num = _require_strict_int(entry["button"], f"buttons[{b_idx}].button")
+                if btn_num < 1:
+                    raise ValueError(f"Invalid button number {btn_num} for button {b_idx}")
+                norm_btn["value"] = btn_num
+            elif atype == "special":
+                if "special" not in entry:
+                    raise ValueError(f"Button {b_idx} with actionType 'special' requires 'special'")
+                code = special_code_from_token(entry["special"])
+                norm_btn["value"] = CODE_TO_SPECIAL_NAME.get(code, str(entry["special"]))
+                norm_btn["code"] = code
+            elif atype == "key":
+                token = entry.get("key", entry.get("keyCode"))
+                if token is None:
+                    raise ValueError(f"Button {b_idx} with actionType 'key' requires 'key'")
+                code = key_code_from_token(token)
+                norm_btn["value"] = key_name_from_code(code)
+                norm_btn["code"] = code
+            elif atype == "macro":
+                if "macro" not in entry:
+                    raise ValueError(f"Button {b_idx} with actionType 'macro' requires 'macro'")
+                steps = parse_macro_steps(entry["macro"])
+                if not macro_steps_to_tuples(steps):
+                    raise ValueError(f"Button {b_idx} macro cannot be empty")
+                norm_btn["value"] = steps
+            btn_out.append(norm_btn)
+    normalized["buttons"] = btn_out
+
+    return normalized
+
+
 def button_meta(index: int, is_g604: bool) -> tuple[str, str]:
     if is_g604 and index in G604_BUTTON_LABELS:
         return G604_BUTTON_LABELS[index]
@@ -734,6 +877,8 @@ class RatbagBackend:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
         btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
+        if btn_idx < 0 or btn_idx >= len(btn_paths):
+            raise ValueError(f"Button index {btn_idx} out of range (0..{len(btn_paths) - 1})")
         self._apply_button_mapping(btn_paths[btn_idx], action_type, value)
         self._commit(dev_path)
         return self.snapshot()
@@ -743,41 +888,121 @@ class RatbagBackend:
         if not dev_path:
             raise RuntimeError("No mouse connected")
         p_path = self._get_profile_path(dev_path, profile_idx)
-        if "reportRate" in preset:
-            self._set_prop(p_path, self.IFACE_PROFILE, "ReportRate", self.GLib.Variant("u", int(preset["reportRate"])))
-        res_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Resolutions")
-        for r in preset.get("resolutions", []):
-            r_idx = int(r["index"])
-            if r_idx >= len(res_paths):
-                continue
-            r_path = res_paths[r_idx]
-            current = self._get_prop(r_path, self.IFACE_RESOLUTION, "Resolution")
-            dpi = int(r["dpi"])
-            if isinstance(current, (tuple, list)):
-                var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (dpi, dpi)))
-            else:
-                var = self.GLib.Variant("v", self.GLib.Variant("u", dpi))
-            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
-            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", bool(r.get("disabled", False))))
-            if r.get("active"):
-                self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
-        btn_paths = self._get_prop(p_path, self.IFACE_PROFILE, "Buttons")
-        for b in preset.get("buttons", []):
-            b_idx = int(b["index"])
-            if b_idx >= len(btn_paths):
-                continue
-            atype = b.get("actionType", "none")
-            if atype == "button":
-                self._apply_button_mapping(btn_paths[b_idx], "button", b.get("button", 1))
-            elif atype == "special":
-                self._apply_button_mapping(btn_paths[b_idx], "special", b.get("special", "unknown"))
-            elif atype == "key":
-                self._apply_button_mapping(btn_paths[b_idx], "key", b.get("key", "KEY_A"))
-            elif atype == "macro":
-                self._apply_button_mapping(btn_paths[b_idx], "macro", b.get("macro", []))
-            else:
-                self._apply_button_mapping(btn_paths[b_idx], "none", None)
-        self._commit(dev_path)
+
+        p_props = self._get_all_props(p_path, self.IFACE_PROFILE)
+        res_paths = list(p_props.get("Resolutions", ()))
+        btn_paths = list(p_props.get("Buttons", ()))
+        valid_rates = [int(r) for r in p_props.get("ReportRates", ())]
+
+        res_bounds: dict[int, tuple[int, int]] = {}
+        orig_res_state: list[tuple[str, Any, bool, bool]] = []
+        for idx, r_path in enumerate(res_paths):
+            r_props = self._get_all_props(r_path, self.IFACE_RESOLUTION)
+            avail = [int(x) for x in r_props.get("Resolutions", ())]
+            if avail:
+                res_bounds[idx] = (min(avail), max(avail))
+            orig_res_state.append((
+                r_path,
+                r_props.get("Resolution"),
+                bool(r_props.get("IsDisabled", False)),
+                bool(r_props.get("IsActive", False)),
+            ))
+
+        # Validate the entire preset before staging any D-Bus writes.
+        validated = validate_and_normalize_preset(
+            preset,
+            num_resolutions=len(res_paths),
+            num_buttons=len(btn_paths),
+            valid_report_rates=valid_rates or None,
+            resolution_bounds=res_bounds or None,
+        )
+
+        # Snapshot original state so an interrupted write can restore staged changes.
+        orig_report_rate = int(p_props.get("ReportRate", 0))
+        orig_btn_mappings: list[tuple[str, Any]] = []
+        for b_path in btn_paths:
+            orig_btn_mappings.append((b_path, self._get_prop(b_path, self.IFACE_BUTTON, "Mapping")))
+
+        staged_any = False
+        try:
+            if "reportRate" in validated:
+                self._set_prop(
+                    p_path,
+                    self.IFACE_PROFILE,
+                    "ReportRate",
+                    self.GLib.Variant("u", validated["reportRate"]),
+                )
+                staged_any = True
+
+            # Enable resolutions first, then set DPI/active, then disable requested stages,
+            # avoiding ratbagd rejecting SetActive on a currently-disabled resolution.
+            for r in validated["resolutions"]:
+                r_path = res_paths[r["index"]]
+                if not r["disabled"]:
+                    self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", False))
+                    staged_any = True
+                current = orig_res_state[r["index"]][1]
+                dpi = r["dpi"]
+                if isinstance(current, (tuple, list)):
+                    var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (dpi, dpi)))
+                else:
+                    var = self.GLib.Variant("v", self.GLib.Variant("u", dpi))
+                self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
+                staged_any = True
+                if r["active"]:
+                    self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
+                    staged_any = True
+            for r in validated["resolutions"]:
+                if r["disabled"]:
+                    r_path = res_paths[r["index"]]
+                    self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", True))
+                    staged_any = True
+
+            for b in validated["buttons"]:
+                self._apply_button_mapping(btn_paths[b["index"]], b["actionType"], b["value"])
+                staged_any = True
+
+            self._commit(dev_path)
+        except Exception as exc:
+            if staged_any:
+                # Best-effort rollback of uncommitted staged D-Bus changes.
+                try:
+                    if orig_report_rate > 0:
+                        self._set_prop(
+                            p_path,
+                            self.IFACE_PROFILE,
+                            "ReportRate",
+                            self.GLib.Variant("u", orig_report_rate),
+                        )
+                    for r_path, orig_dpi, orig_disabled, orig_active in orig_res_state:
+                        if not orig_disabled:
+                            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", False))
+                        if isinstance(orig_dpi, (tuple, list)) and len(orig_dpi) >= 2:
+                            var = self.GLib.Variant("v", self.GLib.Variant("(uu)", (int(orig_dpi[0]), int(orig_dpi[1]))))
+                            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
+                        elif orig_dpi is not None:
+                            var = self.GLib.Variant("v", self.GLib.Variant("u", int(orig_dpi)))
+                            self._set_prop(r_path, self.IFACE_RESOLUTION, "Resolution", var)
+                        if orig_active:
+                            self._call(r_path, self.IFACE_RESOLUTION, "SetActive")
+                    for r_path, _orig_dpi, orig_disabled, _orig_active in orig_res_state:
+                        if orig_disabled:
+                            self._set_prop(r_path, self.IFACE_RESOLUTION, "IsDisabled", self.GLib.Variant("b", True))
+                    for b_path, orig_mapping in orig_btn_mappings:
+                        if isinstance(orig_mapping, (tuple, list)) and len(orig_mapping) == 2:
+                            m_type, m_val = int(orig_mapping[0]), orig_mapping[1]
+                            if m_type == ACTION_NONE:
+                                self._call(b_path, self.IFACE_BUTTON, "Disable")
+                            elif m_type in (ACTION_BUTTON, ACTION_SPECIAL, ACTION_KEY):
+                                payload = self.GLib.Variant("(uv)", (m_type, self.GLib.Variant("u", int(m_val))))
+                                self._set_prop(b_path, self.IFACE_BUTTON, "Mapping", payload)
+                            elif m_type == ACTION_MACRO:
+                                tuples = [(int(t), int(v)) for t, v in m_val]
+                                payload = self.GLib.Variant("(uv)", (ACTION_MACRO, self.GLib.Variant("a(uu)", tuples)))
+                                self._set_prop(b_path, self.IFACE_BUTTON, "Mapping", payload)
+                except Exception:
+                    pass
+            raise RuntimeError(f"Failed to apply preset (changes rolled back): {exc}") from exc
         return self.snapshot()
 
 
@@ -988,13 +1213,45 @@ class MockRatbagBackend:
 
     def apply_preset(self, profile_idx: int, preset: dict[str, Any]) -> dict[str, Any]:
         st = self._load()
+        if profile_idx < 0 or profile_idx >= len(st["profiles"]):
+            raise ValueError(f"Profile index {profile_idx} out of range")
         p = st["profiles"][profile_idx]
-        if "reportRate" in preset:
-            p["reportRate"] = int(preset["reportRate"])
-        if "resolutions" in preset:
-            p["resolutions"] = preset["resolutions"]
-        if "buttons" in preset:
-            p["buttons"] = preset["buttons"]
+        res_bounds = {r["index"]: (int(r["minDpi"]), int(r["maxDpi"])) for r in p["resolutions"]}
+        validated = validate_and_normalize_preset(
+            preset,
+            num_resolutions=len(p["resolutions"]),
+            num_buttons=len(p["buttons"]),
+            valid_report_rates=[int(x) for x in p.get("reportRates", [])] or None,
+            resolution_bounds=res_bounds,
+        )
+        if "reportRate" in validated:
+            p["reportRate"] = validated["reportRate"]
+        if validated["resolutions"]:
+            any_active = any(r["active"] for r in validated["resolutions"])
+            if any_active:
+                for cur in p["resolutions"]:
+                    cur["active"] = False
+            for r in validated["resolutions"]:
+                target = p["resolutions"][r["index"]]
+                target["dpi"] = r["dpi"]
+                target["disabled"] = r["disabled"]
+                if any_active:
+                    target["active"] = r["active"]
+        for b in validated["buttons"]:
+            target = p["buttons"][b["index"]]
+            for k in ("button", "special", "key", "keyCode", "macro"):
+                target.pop(k, None)
+            atype = b["actionType"]
+            target["actionType"] = atype
+            if atype == "button":
+                target["button"] = b["value"]
+            elif atype == "special":
+                target["special"] = b["value"]
+            elif atype == "key":
+                target["key"] = b["value"]
+                target["keyCode"] = b["code"]
+            elif atype == "macro":
+                target["macro"] = b["value"]
         self._save(st)
         return self.snapshot()
 

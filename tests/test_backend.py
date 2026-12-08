@@ -170,6 +170,100 @@ class TestG604Backend(unittest.TestCase):
         self.assertEqual(tuples, [(1, 29), (3, 15), (2, 29)])
         self.assertEqual(mod.tuples_to_macro_steps(tuples), steps)
 
+    def test_invalid_preset_rejected_atomically(self) -> None:
+        mod = load_ctl_module()
+        before = self.run_cli("status")
+        orig_profile = before["profiles"][1]
+
+        presets_dir = self.cfg_dir / "presets"
+        presets_dir.mkdir(parents=True, exist_ok=True)
+
+        invalid_cases = [
+            # Negative resolution index must not wrap around to last element
+            {
+                "id": "neg_res",
+                "name": "Neg Res",
+                "reportRate": 125,
+                "resolutions": [{"index": -1, "dpi": 1600, "disabled": False, "active": True}],
+                "buttons": [],
+            },
+            # Negative button index must not wrap around to last button
+            {
+                "id": "neg_btn",
+                "name": "Neg Btn",
+                "reportRate": 125,
+                "resolutions": [],
+                "buttons": [{"index": -1, "actionType": "none"}],
+            },
+            # Unknown actionType must not fall through to disabling button, and earlier valid
+            # changes (reportRate + valid button 0) must not be partially applied
+            {
+                "id": "bad_action",
+                "name": "Bad Action",
+                "reportRate": 125,
+                "resolutions": [{"index": 0, "dpi": 1600, "disabled": False, "active": True}],
+                "buttons": [
+                    {"index": 3, "actionType": "key", "key": "KEY_F13"},
+                    {"index": 4, "actionType": "explode_mouse"},
+                ],
+            },
+            # Out-of-range index must be rejected
+            {
+                "id": "oob_btn",
+                "name": "OOB Btn",
+                "reportRate": 125,
+                "resolutions": [],
+                "buttons": [{"index": 99, "actionType": "none"}],
+            },
+            # Active + disabled resolution must be rejected
+            {
+                "id": "active_disabled",
+                "name": "Active Disabled",
+                "reportRate": 125,
+                "resolutions": [{"index": 0, "dpi": 800, "disabled": True, "active": True}],
+                "buttons": [],
+            },
+        ]
+
+        for case in invalid_cases:
+            (presets_dir / f"{case['id']}.json").write_text(json.dumps(case), encoding="utf-8")
+            res = self.run_cli("preset", "load", case["id"], "1")
+            self.assertFalse(res["connected"], f"Case {case['id']} should fail")
+            self.assertEqual(res["error"], "error", f"Case {case['id']} should return error")
+            after = self.run_cli("status")
+            self.assertEqual(
+                after["profiles"][1],
+                orig_profile,
+                f"Case {case['id']} must leave target profile completely unchanged",
+            )
+
+        # Direct validator sanity check on valid preset
+        valid = mod.validate_and_normalize_preset(
+            {
+                "reportRate": 500,
+                "resolutions": [{"index": 0, "dpi": 1600, "disabled": False, "active": True}],
+                "buttons": [{"index": 3, "actionType": "key", "key": "KEY_F13"}],
+            },
+            num_resolutions=5,
+            num_buttons=15,
+            valid_report_rates=[125, 250, 500, 1000],
+            resolution_bounds={0: (100, 25500)},
+        )
+        self.assertEqual(valid["reportRate"], 500)
+        self.assertEqual(valid["buttons"][0]["value"], "KEY_F13")
+
+    def test_installer_script_avoids_command_string_interpolation(self) -> None:
+        installer = (Path(__file__).resolve().parents[1] / "contrib" / "install-ratbagd-resync.sh").read_text(
+            encoding="utf-8"
+        )
+        # Must not interpolate SERVICE_SRC or UDEV_SRC into an INSTALL_CMD string
+        self.assertNotIn("INSTALL_CMD=", installer)
+        # Must pass paths as separate positional arguments to /bin/sh -eu -c '...' _ "$SERVICE_SRC" "$UDEV_SRC"
+        self.assertIn('_ "${SERVICE_SRC}" "${UDEV_SRC}"', installer)
+        # Must check destination ownership (0:0) and reject symlinks before replacing
+        self.assertIn('stat -c "%u:%g"', installer)
+        self.assertIn('[ -L "$dst" ]', installer)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
